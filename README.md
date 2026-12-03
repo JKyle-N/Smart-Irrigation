@@ -166,18 +166,32 @@ and `Commissioning_Flash_Plan.md` stages the testing.
 
 ## Status
 
-**web v.4 "pure ultrasonic", 18 Nov 2026.** All three controllers compile cleanly (PlatformIO `esp32dev` /
-`nanoatmega328`), and the host tests run in GitHub Actions on every push (`pio test -e native` on ESP1 and ESP2).
+**web v.4 "pure ultrasonic", 3 Dec 2026.** All three controllers compile cleanly (PlatformIO `esp32dev` /
+`nanoatmega328`), and the host tests run in GitHub Actions on every push (`pio test -e native` on ESP1 and ESP2;
+303 and 86 tests on 3 Dec).
 
-**On the rig:** ESP32 #1 runs `web v.4 (2026-11-18h)` and ESP32 #2 the two-step fill, both flashed on the evening of
+**In this repository (built and host-tested, NOT flashed yet):** ESP32 #1
+`web v.4 (2026-12-02d …)`: a link to the website rebuilt for a weak Wi-Fi (TLS buffer pool, a report every 10 s while
+the website is open, one request for the small reads), ESP32 #2 kept powered with an EN reset line (GPIO14) and a Nano
+RESET line (GPIO32), a 06:00–08:00 default watering time for every zone, water learning, an SD-card calibration
+backup, an afternoon rain hold, three Firebase device accounts, and over-the-air updates through the Realtime Database
+(new partition table: the first flash must be over USB; there is no rollback). ESP32 #2: idle self-heal 24 h instead of
+30 min, so **flash ESP2 together with ESP1**. What to check after flashing: `ESP1/AFTER_FLASHING.txt`; the wiring:
+`ESP1/WIRING_CHANGES_2026-12-02.txt`.
+
+**On the rig:** still ESP32 #1 `web v.4 (2026-11-18h)` and ESP32 #2 the two-step fill, both flashed on the evening of
 18 Nov. The Nano runs its 17 Nov build. The first forced run with the two-step fill (A+B, 5.0 L) delivered 5.92 L;
 single-run fills earlier that day had come in 27 % short to 53 % over.
 
 **Where to read more:** the reference
 [`Smart_Irrigation_System_Reference_FINAL.md`](Smart_Irrigation_System_Reference_FINAL.md):
 - §5.0 explains the whole system in brief;
+- **§29.15 lists every change from 20 Nov to 3 Dec 2026**;
 - §19.4.9.28–34 and §29.12 cover the 18 Nov changes;
 - §20.5 covers the inverter noise.
+
+`ESP1/PLAN_B_README.md` is the change log of ESP32 #1, newest first. The website itself is described in
+[`Website_Reference_FINAL.md`](Website_Reference_FINAL.md).
 
 **Most important open items:**
 - ESP32 #1 restarts when its supply dips: give it and the A7670C a 2 A supply and a large capacitor at the modem.
