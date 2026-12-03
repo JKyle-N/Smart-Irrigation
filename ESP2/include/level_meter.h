@@ -243,6 +243,17 @@ static inline bool ewTick(EmptyWin &w, bool inZone, float mixL, uint32_t now, ui
   w.t0 = now; w.mix0 = mixL;                          // still filling: judge the next window from here
   return false;
 }
+/* The fill's run time is up while a window is still open (3 Dec 2026, the reservoir probe). A fill shorter than one
+ * window was never judged: it ended "on time", settled for a minute, measured nothing, and topped up -- so a truly
+ * empty reservoir ran the transfer pump dry twice. Judged here on what the window has seen so far, if it has seen at
+ * least minMs of it: less than riseL (the whole window's figure, no scaling) = empty. A working transfer pump (~11.7
+ * L/min) gives ~1 L in 5 s, so a healthy fill clears it with room to spare. Shorter than minMs: no verdict (the
+ * settle and top-up then decide, as before). Not in the zone or no window: no verdict. */
+static inline bool ewEmptyAtEnd(const EmptyWin &w, bool inZone, float mixL, uint32_t now, uint32_t minMs, float riseL) {
+  if (!inZone || !w.on) return false;
+  if ((uint32_t)(now - w.t0) < minMs) return false;
+  return mixL - w.mix0 < riseL;
+}
 
 /* Reservoir cross-check for a finished fill: the mixing tank rose by mixUpL, the reservoir fell by resDownL.
  * Both are measured by different sensors; a big disagreement means one of them (or a tank calibration) is

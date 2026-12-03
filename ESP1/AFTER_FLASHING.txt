@@ -1,4 +1,18 @@
-AFTER FLASHING ESP1  (firmware: web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup))
+AFTER FLASHING ESP1  (firmware: web v.4 (2026-12-03c Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe))
+
+BEFORE YOU FLASH THIS BUILD (3 Dec 2026) -- ESP1/WIRING_CHANGES_2026-12-03.txt:
+  a. ESP2 must be on the PERMANENT supply, and the GPIO4 relay must feed only the PCF8575 + relay board.
+     This firmware keeps GPIO4 OFF whenever the rig is idle. If ESP2 is still behind that relay it will lose
+     power at idle and ESP1 will report ESP2_SILENCE.
+  b. The GPIO14 -> ESP2 EN wire is NO LONGER OPTIONAL. ESP1 never power-cycles ESP2 any more, so the EN reset is
+     the only cure for a frozen ESP2. Fit it through the 2N2222 (the plain wire also works with this firmware,
+     but it stops ESP2 taking a USB upload while ESP1 is unpowered).
+  c. Flash ESP2 TOO, with its 3 Dec build. The two boards now speak a BANK,ON / BANK,UP / BANK,OFF handshake; an
+     old ESP2 never answers BANK,UP, so every run, pump test and Testing session would time out.
+  d. (03c) A LOW RESERVOIR READING NO LONGER STOPS A RUN (condensation on the sensor head reads the tank empty). The
+     run starts; if the mixing tank does not rise within ~10 s the fill ends as RES_EMPTY (alert + SMS) and, on a
+     fertigation, the nutrients are skipped (INFO,DOSE_SKIPPED in the log). So with a truly empty reservoir the transfer
+     pump runs dry a few seconds once per watering time. Refill it, or clean the head if it really has water.
 ====================================================================================================
 
 Do these on the website (https://citu-smart-irrigation.web.app) or the Android app, signed in as an operator.
@@ -7,7 +21,7 @@ Times are what the same firmware did against Firebase on a PC on 26 Nov 2026.
  1. LCD: the normal screen comes back within about 20 s.
  2. Within 1-2 minutes the website says ESP1 is connected.
  3. Diagnostics > Firmware reads:
-       web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup)
+       web v.4 (2026-12-03c Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe)
     (Still the old name after 3 minutes? The flash did not take: run FLASH_ESP1.cmd again.)
  4. With the page open, the report line says "every 10 s, live while the website is open", and the report age
     stays under about 20 s. (On the PC: live 3-7 s after the page opened, then a report every 10.2 s.)
@@ -22,26 +36,35 @@ Times are what the same firmware did against Firebase on a PC on 26 Nov 2026.
  5d. NEW 2 Dec 2026 -- the three facts that prove THIS build is running. Diagnostics > "The rig's other
      boards" shows all three, BUT only if the website is on release 2026-12-02.2 or later (step 5c shows the
      release). On an older site the rows are absent and you must read them from the raw report instead:
-       esp2AlwaysOn  = true   ESP2 is no longer powered down during idle.
+       esp2AlwaysOn  = true   ESP2 is on permanent power (it is never switched by ESP1).
        nanoHwResets  = 0      GPIO32 pulses today. 0 is the healthy value.
        esp2EnResets  = 0      GPIO14 pulses since boot. 0 is the healthy value.
      If esp2AlwaysOn is missing or false, the old firmware is still running.
      A NON-ZERO count is not a failure of the flash -- it means that rung was actually needed. Check the SD
      log for NANO|HW_RESET or ESP2|HW|EN_RESET and find out why the board needed resetting.
 
- 5e. ESP2 stays powered. Previously ESP2 was dark whenever the rig was idle. Now, with the rig idle, ESP2
-     should be powered and talking: it sends STATUS,ESP2,OK every 5 s, so ESP1 never shows an ESP2 silence
-     fault during idle. If you see ESP2_SILENCE or ESP2_COMM_LOST while idle, stop and check the GPIO4 relay
-     is being held ON -- do NOT assume the firmware is wrong, check the wiring first.
+ 5e. ESP2 stays powered; the ACTUATOR BANK does not (3 Dec 2026). With the rig idle, ESP2 is powered and talking
+     (STATUS,ESP2,OK every 5 s, so no ESP2 silence fault during idle), and the GPIO4 relay is OFF: the PCF8575 and
+     the relay board have no power. In the raw report, diagnostics.esp2 reads powered true, available true,
+     bankPowered false. The SD log's 5-minute HEALTH line reads "...|ESP2:on|BANK:off|...".
+     Then start a pump test from the website (Manual/Test > mixer). The SD log must show, in this order:
+       ESP1,BANK,ON  ->  ESP2,RESP,BANK;UP  ->  ESP1,CMD,ESP2|EXERCISE,...  ->  (the test)  ->  ESP1,BANK,OFF
+     and the relay must click on for the test and off again about 10 s after it ends.
+     If you see ESP2_SILENCE or ESP2_COMM_LOST while idle, ESP2 is probably still on the GPIO4 relay: check
+     WIRING_CHANGES_2026-12-03.txt change 1 before suspecting the firmware.
+     If a run, pump test or Testing session fails with "the relay board never powered up" (ESP2_NO_READY|BANK),
+     the relay did not power the PCF8575, or ESP2 is still on its old firmware.
 
  5f. ESP2 should NOT reboot every half hour. Watch for about an hour: the SD log must NOT fill with
      INFO,IDLE_RESET + READY,ESP2 pairs. ESP2's idle self-heal was 30 minutes, which was harmless only
      because ESP1 used to cut its power during idle; it is now 24 hours. If you see half-hourly reboots,
      ESP2 is running its OLD firmware -- reflash ESP2 as well (ESP2/ builds unchanged in size, 29.3%).
 
- 5g. NEW 2 Dec 2026 -- water learning, in SHADOW MODE. The firmware now watches every finished run and keeps its
-     own estimate of how many litres raise a column by one moisture point. It does NOT decide any watering yet:
-     WATER_BUDGET_L still does, so nothing about how much water the plants get has changed with this flash.
+ 5g. Water learning. NOTE 3 Dec 2026: WATER_LEARN_ACTS is now 1 (raised on the owner's instruction), so the learner
+     DOES size runs for a calibrated column; an uncalibrated column (learnK0 0) still waters WATER_BUDGET_L, exactly
+     as before. The text below was written for the shadow build and is kept for the field meanings.
+     The firmware watches every finished run and keeps its own estimate of how many litres raise a column by one
+     moisture point.
      In the raw report, each column under sensors.zones carries:
        learnWhy               ABSENT right after this flash, and that is correct: the field only appears once a
                               run has finished its two-hour wait. It must NOT read 0 -- 0 means "the last sample
@@ -49,8 +72,8 @@ Times are what the same firmware did against Firebase on a PC on 26 Nov 2026.
                               p_FC are set.
        (no other learn* fields) while learnK0 is 0, there is nothing to report but the absence.
      And in diagnostics:
-       waterLearnActs = false  shadow mode. If this is ever true, the learner is driving: that is deliberate
-                               and must never happen by accident.
+       waterLearnActs = true   (3 Dec 2026 build) the learner sizes runs for calibrated columns. false means an
+                               older, shadow-mode build is running.
      Nothing to check beyond those two. The learner stays dormant until k0 and p_FC are measured and compiled
      per column -- the one-morning-per-column procedure in Moisture_Water_Budget_Calibration.docx sections 4-5,
      and section 13 for the trial week that follows.
@@ -130,12 +153,13 @@ FLASHING THIS BUILD -- READ BEFORE YOU START  (new on 2 Dec 2026)
        and FLASH_ESP1.cmd only write the app, bootloader and partition table, so NVS survives;
        nvs sits at the same 0x9000/0x5000 in both tables. An erase means re-provisioning by SMS and
        re-calibrating from scratch.
- * FLASH ESP2 TOO. ESP2's idle self-heal window had to change (30 min -> 24 h) because ESP1 no longer
-   powers it down. Flashing only ESP1 leaves ESP2 rebooting itself every half hour. See step 5f.
- * THE TWO NEW WIRES ARE OPTIONAL FOR THIS FLASH. GPIO32 (Nano RESET) and GPIO14 (ESP2 EN) are parked
-   released in setup() and are only used if a recovery escalates, so the firmware is safe to flash
-   before either wire exists. Until they are fitted, those two rungs simply do nothing and the ladders
-   fall through to what they did before. Wiring: ESP1/WIRING_CHANGES_2026-12-02.txt.
+ * FLASH ESP2 TOO, ALWAYS TOGETHER WITH ESP1. ESP2's idle self-heal window had to change (30 min -> 24 h)
+   because ESP2 is never powered down now, and since 3 Dec 2026 both boards speak the BANK,* handshake.
+   Flashing only one of them breaks every relay action. See steps 5e and 5f.
+ * WIRES. GPIO32 (Nano RESET) is still optional: until it is fitted the Nano ladder stops at RESET_REQ.
+   GPIO14 (ESP2 EN) is REQUIRED from 3 Dec 2026: it is the only way ESP1 can restart a frozen ESP2 (there is
+   no power-cycle any more). Wiring: ESP1/WIRING_CHANGES_2026-12-03.txt (GPIO14 + the bank supply) and
+   ESP1/WIRING_CHANGES_2026-12-02.txt (GPIO32).
  * ROLLBACK: Rollback_2026-12-02_pre_OTA/ (source + prebuilt_bin for ESP1 and ESP2, md5 manifest, and
    README_RESTORE.md with the esptool offsets). The rig's own previous firmware, web v.4 (2026-11-18h),
    is in Firmware_ESP1_18h_rollback_2026-12-02/prebuilt_bin/.
@@ -165,6 +189,10 @@ CLOUD UPDATE -- HOW TO SEND A NEW ESP1 FIRMWARE OVER THE AIR  (new on 3 Dec 2026
  watering window, on low battery or on the backup battery, with too little memory, or while someone is at the
  LCD menu. A run that starts mid-download ends the download (nothing is committed until the last step). The
  reboot waits until nothing is running.
+ FIRST TRY ON THE RIG (3 Dec 2026, 03c): steps behave as above, but on the rig's weak Wi-Fi (-74..-88 dBm) each
+ piece took 1-3.5 min and the update hit its fixed 20-minute limit at 4/31 (TIMEOUT), leaving the rig untouched.
+ Fix the Wi-Fi first (better than -70 dBm) and publish with --chunk 65536. Every step here is covered by CLAUDE.md
+ Rule 0 (the Firebase hard rule): check .firebase-guard/guard.js status before publishing or sending FW_UPDATE.
  What it CANNOT do: roll back. The Arduino bootloader has rollback disabled. Every byte and the MD5 are checked
  before the new image is made the boot image, but an image that is intact and then misbehaves stays. Recovery
  is a USB cable at the rig and a normal Upload. Try the first update on a day someone can drive out.

@@ -7,15 +7,21 @@
 > **§19.4.9**; wherever an older paragraph below still talks about the ResMix / MixIrr meters or about the
 > ultrasonic being "display-only", §19.4.9 is what the firmware does.
 >
-> **State on 3 Dec 2026 (read this first).** The rig itself has not changed since 18 Nov: ESP32 #1 still runs
-> `web v.4 (2026-11-18h)` and has not reported since 19 Nov. Everything built since then is **in the folder, tested on
-> a PC, and not yet flashed**: ESP32 #1 `web v.4 (2026-12-02d …)`, ESP32 #2 (24 h self-heal) and the Nano (comment only).
+> **State on the evening of 3 Dec 2026 (read this first).** The owner flashed **ESP32 #1 `web v.4 (2026-12-03c …)`** over
+> USB at about 15:37 on 3 Dec; it reports again (Wi-Fi weak, −74 to −88 dBm). ESP32 #2 was updated too, by the owner's
+> account (its version is not in the report; a pump test showing `BANK,UP` confirms it). The 3 Dec **database rules are
+> deployed** (≈15:00). The **website** (`SITE_RELEASE 2026-12-03.1`) is **not** deployed. The first over-the-air
+> update on the rig stopped at its 20-minute limit on the weak link (§29.15.20). Firebase changes that could cut the rig
+> off now follow a hard rule (`CLAUDE.md` Rule 0).
 > **§29.15 lists every change from 20 Nov to 3 Dec 2026** and is where to start. In short:
 > - **Website link** rebuilt for a weak Wi-Fi: memory kept for the secure connection (TLS pool), a report every 10 s
 >   while someone has the website open and once a minute otherwise, the four small reads in one request, a 15 s limit
 >   on a stuck connection, and a refusal by the database rules no longer mistaken for a bad sign-in (§29.15.1–3, .6).
-> - **ESP32 #2 stays powered** all the time; GPIO4 is still the emergency stop. Two new wires: **GPIO32 → Nano RESET**
->   (through a transistor) and **GPIO14 → ESP32 #2 EN** (§29.15.7, `ESP1/WIRING_CHANGES_2026-12-02.txt`).
+> - **ESP32 #2 is on permanent power and is never power-cycled**; ESP32 #1 restarts it only through the **GPIO14 → EN**
+>   wire. **GPIO4 now feeds only the actuator bank (PCF8575 + relay board) and is OFF whenever the rig is idle**, ON
+>   only while the bank is used; it is still the emergency stop. A new `BANK,ON / BANK,UP / BANK,OFF` handshake means
+>   ESP32 #1 and #2 must be flashed together (§29.15.18, 3 Dec 2026). Wires: **GPIO32 → Nano RESET** (through a
+>   transistor) and **GPIO14 → ESP32 #2 EN, now through a 2N2222** (`ESP1/WIRING_CHANGES_2026-12-03.txt`; §29.15.7).
 > - **Every zone's default watering time is 06:00–08:00** (zone B was 08:00–10:00) (§29.15.5).
 > - **Water learning** drives the litres per run once a column's `k0` and field capacity are measured; until then a
 >   run uses the 5 L budget as before. A **rain hold** skips afternoon runs at 90 % humidity or more. The calibration is
@@ -194,10 +200,11 @@ measure. The sensors can't see closer than about 20 cm, so a reading near 20 cm 
   the 97 % backstop, an empty reservoir) or the AC is outside its window. A hard fault turns every output off,
   drops P17, keeps the tank's litres in NVS and waits for the operator: STOP, RELEASE, IRRIGATE or NORMAL (§19.4.8).
   Nothing resumes on its own.
-- **ESP32 #1 is the backstop:** it cuts ESP32 #2's power (GPIO4) if ESP32 #2 freezes, and drops any Nano packet that
-  fails its checksum. *(From the 2 Dec build:)* a frozen ESP32 #2 is first reset through its EN pin (GPIO14) and only
-  then power-cycled; a Nano that sends garbage and ignores `RESET_REQ` gets a real RESET pulse (GPIO32, at most 3 a
-  day). GPIO4 stays the emergency stop (§29.15.7).
+- **ESP32 #1 is the backstop:** it drops any Nano packet that fails its checksum, and restarts a frozen ESP32 #2
+  through its EN pin (GPIO14) — `RESET_SELF` first, then the EN pulse, then capped EN-reset retries. *(From the 3 Dec
+  build:)* ESP32 #2's supply is never switched; GPIO4 powers only the actuator bank, is OFF at idle, and is cut at once
+  by an emergency stop or when ESP32 #2 stops answering (§29.15.18). A Nano that sends garbage and ignores
+  `RESET_REQ` gets a real RESET pulse (GPIO32, at most 3 a day).
 - **Watchdogs** on both ESP32s. A restart during a run stops the run and asks for a tank check.
 - **Emergency stop** from the LCD (MODE+BACK), by SMS or from the website.
 - **Fail-safe wiring:** every load sits on a normally-open contact behind P17, so a reset or a lost signal leaves
@@ -586,7 +593,7 @@ ESP#2 → Send DONE
 - ESP#1 waits for response
 - If no response:
   - Retry command
-  - Optional power-cycle ESP#2
+  - Reset ESP#2 (RESET_SELF, then its EN pin on GPIO14; ESP#2 is never power-cycled since 3 Dec 2026)
 
 ## 9.5. GSM Command Format
 
@@ -1299,11 +1306,13 @@ Normal startup sequence:
 
 1. ESP32 #1 boots
 2. RTC, logging, and supervisory systems initialize
-3. ESP32 #1 enables GPIO4 relay power to ESP32 #2
+3. ESP32 #1 keeps the GPIO4 relay (the actuator bank) OFF and tells ESP32 #2 `BANK,OFF` *(3 Dec 2026: ESP32 #2 is
+   on permanent power and is already running; the steps below are its own boot, whenever it restarts)*
 4. ESP32 #2 boots
-5. ESP32 #2 initializes PCF8575 outputs to SAFE state (HIGH/OFF)
+5. ESP32 #2 initializes PCF8575 outputs to SAFE state (HIGH/OFF) — or, with the bank unpowered, does so on the next
+   `BANK,ON` and answers `BANK,UP`
 6. ESP32 #2 sends READY signal to ESP32 #1
-7. ESP32 #1 validates ESP32 #2 communication
+7. ESP32 #1 validates ESP32 #2 communication (a READY, or the answer to `STATUS_REQ`)
 8. Arduino Nano communication enabled
 9. Arduino Nano begins structured sensor transmission
 10. ESP32 #1 validates initial sensor data
@@ -1510,7 +1519,8 @@ A missed heartbeat window alone does NOT declare `ESP2_SILENCE`. After the fresh
 up to **5 times at 2 s spacing (~10 s)**. Any single frame received from ESP32 #2 during this
 window — a heartbeat or a probe reply — cancels the probe and clears the condition. Only when all
 5 probes go unanswered does ESP32 #1 raise `ESP2_SILENCE` (Major) and enter the recovery ladder
-(soft `RESET_SELF` → power-cycle). This prevents a false silence declaration — caused by a
+(soft `RESET_SELF` → EN reset on GPIO14 → capped EN-reset retries; no power-cycle since 3 Dec 2026, §29.15.18).
+This prevents a false silence declaration — caused by a
 transient link glitch, an RX buffer drop, or a momentarily starved ESP32 #1 loop — from needlessly
 resetting a healthy actuator controller.
 
@@ -3396,37 +3406,46 @@ I2C Devices with adress:
 ---
 
 
-## 18.8. 🔹 Relay Power Control (ESP32 #2)
+## 18.8. 🔹 Actuator Bank Power (GPIO4) — OFF at idle (3 Dec 2026)
 
-| GPIO | Function                         |
-|------|----------------------------------|
-| 4    | Relay control for ESP32 #2 power |
+| GPIO | Function                                                         |
+|------|------------------------------------------------------------------|
+| 4    | Relay for the **actuator bank**: the PCF8575 and the relay board |
 
-- GPIO4 controls a relay that powers ESP32 #2 **and the PCF8575**
-- Used for:
-  - ~~Power saving during idle~~ — **RETIRED 2 Dec 2026.** ESP2 is now powered continuously (`ESP2_ALWAYS_ON` in `ESP1/src/main.cpp`); `esp2SetPower(false)` is a no-op unless `force` is set.
-  - **The emergency stop and the frozen-ESP2 backstop** (`force`) — the only thing that makes the actuator bank hardware-dead, because cutting this relay drops the PCF8575 and with it P17 (Section 19.4.8), whatever ESP2's firmware is doing. This is also what the manual MODE+BACK E-stop pulls. **Do not retire GPIO4.**
-  - System recovery, as the LAST rung: the ladder is now RESET_SELF → an **EN pulse on ESP1 GPIO14** → the relay power-cycle. The EN rung is preferred because it leaves the PCF8575 powered (no inrush, no relay wear, no drop to the main battery on the way). An EN reset is **not** an emergency stop: the PCF8575 keeps its own supply and holds its outputs for the ~2–8 s until ESP2 reboots and re-initialises them.
-- Relay is active HIGH (via transistor driver)
-- `setup()` still parks GPIO4 LOW, so an ESP1 reboot leaves the actuators dead until STARTUP_SYNC powers the bank up deliberately. Always-on means "never cut to save power", not "powered before anyone has looked at the rig".
+> **3 Dec 2026, the owner's rules:** *"GPIO4 must be off at idle_state; the only time it is on is when it is used"*,
+> and *"ESP2 is powered all the time and the power is not controlled, but the reset from the ESP1."* Before this,
+> GPIO4 powered ESP32 #2 **and** the PCF8575 (OFF-during-idle until 2 Dec, always on 2–3 Dec). Now ESP32 #2 is on
+> the permanent supply and the relay feeds only the bank (`ESP1/WIRING_CHANGES_2026-12-03.txt`).
 
-- Because ESP32 #2 and the PCF8575 are power-dependent on GPIO4 relay control, cutting GPIO4 de-energizes the PCF8575 — including P17, the master actuator-power cutoff (Section 19.4.8). So cutting GPIO4 forces all actuators OFF as a hardware backstop. (The Nano hardware-reset pathway no longer exists; P17 was repurposed from Nano RESET to the master cutoff.)
+- **OFF in IDLE_STATE.** ON only while something uses the bank: a scheduled or forced run, a pump exercise or website
+  pump test, LCD Testing or a website pulse / manual hold, Calibration (its primes and rate runs), a held fault
+  waiting for RESUME, and the backup-battery hold (P0 lives on the PCF8575). Every place such a use ends turns it off
+  again (`bankSetPower(false)`). Sensor Diag and the website's DIAG_SWEEP only read sensors and leave it OFF.
+- **Handshake.** ESP32 #1 switches GPIO4 on and sends `BANK,ON`. ESP32 #2 waits for the PCF8575 to answer (after
+  100 ms, probing every 50 ms, up to 3 s), writes the all-OFF word and replies `BANK,UP`. Nothing that moves a relay
+  is sent before that: a run, exercise or Testing session waits for `BANK,UP` (8 s budget, then `ESP2_NO_READY|BANK`,
+  "the relay board never powered up"). ESP32 #1 repeats `BANK,ON` each second until answered. ESP32 #2 refuses a
+  stray relay command with `BUSY,BANK_OFF`. A PCF8575 that never answers gives `BANK,FAIL` and `PCF_FAIL`.
+- **Off.** Cutting GPIO4 sends `BANK,OFF`: ESP32 #2 stays up, forgets the chip's outputs (a re-powered PCF8575 starts
+  all-HIGH = all OFF, P17 de-energized), stops any job it was running, and no longer treats an unanswered PCF8575 as
+  a fault.
+- **Emergency stop.** `force` (MODE+BACK, the website's E-stop, a Critical fault) cuts GPIO4 at once — the bank is
+  hardware-dead, P17 with it — and ESP32 #2 stays alive to report it. **Do not retire GPIO4.**
+- **A silent ESP32 #2** is not trusted with live relays: the EN rung and every later reset also force-cut the bank.
+- Relay is active HIGH (via transistor driver). `setup()` parks GPIO4 LOW and STARTUP_SYNC tells ESP32 #2
+  `BANK,OFF`, so an ESP32 #1 reboot leaves the bank dead and stops whatever ESP32 #2 was doing (ESP32 #2 itself no
+  longer restarts with ESP32 #1).
 
-### 18.8.1. Minimum on-time + idle heartbeat poll
+### 18.8.1. Minimum bank on-time + idle link poll
 
-> **2 Dec 2026 build:** with ESP32 #2 always powered, the power-off half of this is a no-op. ESP32 #2's 5 s heartbeat
-> keeps it heard, so the poll only starts if it has been silent for 10 min (day) / 1 h (night); a poll with no reply
-> still runs the recovery ladder, now RESET_SELF → EN pulse → power-cycle (§18.9.3).
-
-- **Minimum on-time (10 s):** every ESP32 #2 power-up stays on at least 10 s. A graceful power-off while
-  it has been on for less is deferred until the 10 s elapses (`esp2SetPower` defer + `esp2PowerTick`), so a
-  too-brief power-up can never cut ESP32 #2 before it boots, ACKs, and heartbeats. Only the emergency stop
-  cuts power immediately (`force`).
-- **Idle heartbeat poll:** while idle (no scheduled irrigation/fertigation), if ESP32 #2 has not been heard
-  for **10 minutes (day) / 1 hour (night)**, ESP32 #1 powers it up briefly for a health heartbeat, logs
-  `IDLE_POLL|ALIVE`, then powers it back off (respecting the 10 s minimum). A poll with no reply runs the
-  recovery ladder (RESET_SELF → power-cycle). This keeps ESP32 #2 proven-alive on a cadence without leaving
-  it powered, and prevents false `ESP2_SILENCE` (which is gated on power state).
+- **Minimum on-time (10 s):** each bank power-up stays on at least 10 s, so one use straight after another does not
+  chatter the relay. A graceful off inside that is deferred (`bankSetPower` defer + `bankTick`). The emergency stop
+  and a silent ESP32 #2 cut immediately (`force`). A graceful off also waits (up to 4 s) for ESP32 #2 to bring the
+  boards back from the secondary battery, and never happens during a backup-battery hold.
+- **Idle link poll:** ESP32 #2's 5 s heartbeat keeps it heard. If it has been silent for **10 minutes (day) / 1 hour
+  (night)** while idle, ESP32 #1 sends `STATUS_REQ` (it powers nothing); no reply within 12 s runs the recovery
+  ladder (§18.9.3). While ESP32 #2 is talking, a silence of 120 s plus 5 unanswered probes raises `ESP2_SILENCE` and
+  runs the same ladder.
 
 ---
 
@@ -3460,22 +3479,25 @@ Flow:
 
 ---
 
-### 18.9.3.  External Reset (Power Cycling ESP32 #2)
+### 18.9.3.  External Reset (the wired EN reset of ESP32 #2)
 
-> **2 Dec 2026 build: a reset rung before the power cut.** The ladder is **RESET_SELF (UART) → an EN pulse → the relay
-> power-cycle**. ESP32 #1's **GPIO14** is wired straight to ESP32 #2's **EN** pin (both 3.3 V; ESP2's board already has
-> the 10 k pull-up and 100 nF) and is driven open-drain: LOW for 5 ms resets ESP32 #2, released it floats. The EN reset
-> leaves the PCF8575 powered (no inrush, no relay wear), so it is preferred for a freeze; the power-cycle stays as the
-> last resort because it is the only unconditional one. An EN reset is **not** an emergency stop: the PCF8575 holds its
-> outputs for the ~2–8 s until ESP32 #2 is back. Until the wire is fitted the EN rung simply does nothing and the ladder
-> goes on to the power-cycle, as before. Wiring: `ESP1/WIRING_CHANGES_2026-12-02.txt`.
-
-ESP32 #1 controls a relay connected to ESP32 #2 power supply.
+> **3 Dec 2026: there is no power-cycle any more.** ESP32 #2 is on the permanent supply and ESP32 #1 never switches
+> it. The ladder is **RESET_SELF (UART) → an EN pulse on GPIO14 → capped EN-reset retries** (`esp2HardReset()`: cut
+> the bank, EN-reset, re-validate through STARTUP_SYNC; 5 per episode, 30 s apart) **→ `ESP2_COMM_LOST` and one EN
+> reset every 20 min**. The EN rung and every retry also force-cut the actuator bank (GPIO4), because a silent ESP32 #2
+> is not trusted with live relays; ESP32 #2's own boot sets the PCF8575 all-OFF anyway.
+>
+> **Wiring:** GPIO14 → **2N2222** (base 1 k from GPIO14 + 10 k to GND, collector → ESP32 #2 EN, emitter → GND). The
+> firmware's pulse is LOW 5 ms (what a plain wire needs), then HIGH 5 ms (what the transistor needs), then released,
+> so either wiring gets exactly one reset. The plain wire of 2 Dec works, but when ESP32 #1 is unpowered its pin
+> diode clamps EN to about 1 V, so ESP32 #2 can neither boot nor take a USB upload: that was the 3 Dec "cannot upload
+> to ESP2" symptom. The GPIO14 wire is **required** now — without it a frozen ESP32 #2 cannot be recovered at all.
+> `ESP1/WIRING_CHANGES_2026-12-03.txt`.
 
 Recovery process:
-- Turn OFF relay (cut power to ESP#2)
-- Wait for stabilization
-- Turn ON relay (restart ESP#2)
+- Pull ESP32 #2's EN low for ~5 ms (GPIO14), then release it
+- ESP32 #2 reboots, sets every output SAFE, and sends `READY,ESP2`
+- ESP32 #1 re-validates the link; if the bank is still needed it asks again (`BANK,ON`)
 
 Purpose:
 - Recover from complete system freeze
@@ -3484,18 +3506,17 @@ Purpose:
 
 #### 18.9.3.1. Persistent link failure — ESP1-side re-init, cap, slow-retry, self-reset
 
-Power-cycling ESP32 #2 only resets **ESP2's** state; it cannot fix a fault on **ESP32 #1's own UART**
+Resetting ESP32 #2 only resets **ESP2's** state; it cannot fix a fault on **ESP32 #1's own UART**
 (a wedged RX peripheral — framing-error/FIFO lockup) or a **broken physical link**. So repeated
-power-cycles can loop indefinitely without restoring comm. The recovery ladder adds three defenses:
+resets can loop indefinitely without restoring comm. The recovery ladder adds three defenses:
 
 1. **ESP1 UART re-init on every attempt** (`esp2ReinitUart`): `esp2Serial.end()` → `begin()` → drain RX,
-   run at the top of each power-cycle and before each `RESET_SELF`. This is the one link element that
+   run at the top of each EN-reset retry and before each `RESET_SELF`. This is the one link element that
    resetting ESP2 alone never touches.
-2. **Fast-cycle cap → `ESP2_COMM_LOST` → slow-retry.** After **5** fast power-cycles in an episode
-   (`ESP2_MAX_FAST_CYCLES`), ESP32 #1 stops hammering the relay: it latches `ESP2_COMM_LOST` (one Major
-   alert), leaves the fast loop, and falls back to **one gentle re-init + power-cycle every 20 min**
-   (`ESP2_SLOW_RETRY_MS`). A confirmed `READY` / startup validation clears the latch and sends
-   `ESP2_COMM_OK`.
+2. **Fast-reset cap → `ESP2_COMM_LOST` → slow-retry.** After **5** EN-reset retries in an episode
+   (`ESP2_MAX_HW_RESETS`), ESP32 #1 stops: it latches `ESP2_COMM_LOST` (one Major alert), leaves the fast
+   loop, and falls back to **one gentle re-init + EN reset every 20 min** (`ESP2_SLOW_RETRY_MS`). A
+   confirmed `READY` / startup validation clears the latch and sends `ESP2_COMM_OK`.
 3. **Final escalation — one ESP1 self-reset/day.** Hitting the cap also triggers a full ESP32 #1
    `ESP.restart()` (shares the once-per-day RTC-RAM guard with the device-loss self-reset, so no boot
    loop), reinitializing every peripheral including UART1.
@@ -3771,7 +3792,8 @@ Testing mode is a manual bench-test feature for exercising individual actuators 
 * While in testing mode: automation is disabled, scheduled runs are suppressed, and no automatic irrigation/fertigation occurs.
 * GSM alerts remain active.
 * This is a distinct global state: `TEST_MODE` (Section 10.11).
-* Both ESP32 #1 and ESP32 #2 are aware they are in testing mode; ESP32 #2 must be powered ON (GPIO4 relay enabled).
+* Both ESP32 #1 and ESP32 #2 are aware they are in testing mode; the actuator bank must be powered (GPIO4 relay ON,
+  and ESP32 #2's `BANK,UP` received) before `TEST,ENTER` is sent (3 Dec 2026).
 
 #### 18.10.8.2. Momentary (Dead-Man) Relay Control
 
@@ -4753,7 +4775,7 @@ On a hard fault that warrants stopping actuation (FLOW_FAIL, PWR_FAIL, SAFE_STOP
 1. Sets all P0–P16 outputs to SAFE/OFF and **de-energizes P17** (bank hardware-dead).
 2. **PAUSES** the sequence, keeping the work order, the current step, and the metered **mixing-tank volume**.
 3. Reports the fault to ESP32 #1 (fault code + location).
-4. **STAYS ALIVE and HOLDS** — ESP32 #2 does NOT power itself off, and ESP32 #1 keeps it powered (does NOT cut GPIO4). Powering it down would forget the water already in the mixing tank and overfill on resume.
+4. **STAYS ALIVE and HOLDS** — ESP32 #2 does NOT power itself off, and ESP32 #1 keeps the actuator bank powered (does NOT cut GPIO4) while the hold waits for RESUME; ESP32 #2 itself is always powered since 3 Dec 2026. Powering it down would forget the water already in the mixing tank and overfill on resume.
 
 The mixing-tank volume is **measured by the mixing-tank ultrasonic** (web v.4, §19.4.9) — a settled reading before every fill and every delivery, the measured level after — and the last figure is **persisted to NVS**, so even an unexpected reboot/brown-out cannot make ESP32 #2 assume an empty tank and overfill. (Before web v.4 it was metered by the ResMix / MixIrr flow sensors and the ultrasonic was display-only.) The mixing tank's only outlet is the booster pump → a column (no drain line), so held water is ultimately delivered to a column.
 
@@ -4770,7 +4792,7 @@ There is no automatic resume after a fault; the user must decide. While held, ES
 
 #### 19.4.8.3. Hardware Backstop Retained (GPIO4)
 
-ESP32 #1's GPIO4 relay (ESP32 #2 power) is retained as a backstop for a FROZEN ESP32 #2 and for the manual MODE+BACK emergency stop: cutting GPIO4 de-energizes the PCF8575 (which drives P17), so the actuator bank goes hardware-dead even if ESP32 #2's firmware has failed.
+ESP32 #1's GPIO4 relay (since 3 Dec 2026 the actuator bank's supply only; ESP32 #2 is on permanent power) is retained as a backstop for a FROZEN ESP32 #2 and for the manual MODE+BACK emergency stop: cutting GPIO4 de-energizes the PCF8575 (which drives P17), so the actuator bank goes hardware-dead even if ESP32 #2's firmware has failed.
 
 #### 19.4.8.4. Testing Mode Interaction
 
@@ -5095,7 +5117,7 @@ The system classifies faults into three levels based on severity and system impa
 ### 23.1.1. Action:
 
 * Send immediate GSM alert
-* Set GPIO4 LOW of ESP #1 → Disable relay supplying ESP32 #2 power
+* Set GPIO4 LOW of ESP #1 → Disable the relay supplying the actuator bank (PCF8575 + relay board; ESP32 #2 stays powered since 3 Dec 2026)
 * Stop all pumps and close all valves
 
 ### 23.1.2. Conditions:
@@ -5330,7 +5352,7 @@ Logged event categories:
 * Every ESP32 #1 → Nano command: ACTIVE/DAY/NIGHT mode changes, RESET_REQ (fault and daily)
 * Every global state change (Section 10.11)
 * All faults (Critical / Major / Minor) and their classification
-* All recovery actions: Nano watchdog events (as inferred), software RESET_REQ, ESP32 #2 soft reset (RESET_SELF) / power-cycle, fault hold + RESUME (sec.19.4.8), ESP32 #1 self-reset
+* All recovery actions: Nano watchdog events (as inferred), software RESET_REQ, ESP32 #2 soft reset (RESET_SELF) / EN reset (GPIO14; the power-cycle was removed 3 Dec 2026), fault hold + RESUME (sec.19.4.8), ESP32 #1 self-reset
 * Dosing events (per nutrient: start, target, measured volume)
 * Actuator start/stop (irrigation, fertigation, transfer, mixing)
 * GSM messages sent and received
@@ -5633,7 +5655,8 @@ Section 9.7.3). Both are classified **Major** on ESP32 #1 (alert + log, no shutd
 
 Extends the manual TEST mode (Section 18.10.8).
 
-* **Robust arming:** opening Settings>Testing powers ESP32 #2 via the GPIO4 relay, **primes**
+* **Robust arming** *(3 Dec 2026: Testing powers the actuator bank, not ESP32 #2, and arming starts at `BANK,UP`
+  instead of after the 2 s prime; the original text follows)*: opening Settings>Testing powers ESP32 #2 via the GPIO4 relay, **primes**
   it (~2 s boot settle), then **re-sends `TEST,ENTER` every ~1 s until ESP32 #2 confirms with
   `ACK,TEST,ENTER`**. This replaces the old reliance on the single boot-time `READY`, which is
   easily lost on a cold relay power-up — leaving ESP32 #2 out of test mode so every `TEST,HOLD`
@@ -5818,7 +5841,7 @@ from GitHub Pages to Firebase Hosting, and there is an Android app):
   the board holds **up to three device accounts**, tried in order, and the rules recognise any uid set to `true` in a
   new **`deviceUids`** list (owner-write only) as well as the original device uid. With no list at all, the rules give
   exactly what they gave before (§29.15.12, §29.15.14).
-- **`/firmware` (3 Dec 2026, rules not deployed):** the published ESP32 #1 image for an over-the-air update, as a
+- **`/firmware` (3 Dec 2026, rules deployed 3 Dec):** the published ESP32 #1 image for an over-the-air update, as a
   manifest plus base64 pieces. Readable by the device accounts and the owner, writable by the owner only. It is in the
   database, not on Hosting, because Hosting is public and the image contains the access-point password, admin PIN and
   owner number (§29.15.13).
@@ -5869,20 +5892,20 @@ text in this document, this section wins for the build in the folder. The detail
 `ESP1/PLAN_B_README.md` (newest first); the rules for whoever edits next are in `CLAUDE.md` (Rules 4 and 6b–6g); what to
 check after flashing is in `ESP1/AFTER_FLASHING.txt`.
 
-### 29.15.0. Where everything stands (3 Dec 2026)
+### 29.15.0. Where everything stands (evening, 3 Dec 2026)
 
 | Part | In the folder | On the rig / live |
 | --- | --- | --- |
-| ESP32 #1 | `web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup)`; `FW_VERSION` `web v.4 (2026-12-02d)` | `web v.4 (2026-11-18h)`, silent since 19 Nov |
-| ESP32 #2 | idle self-heal 24 h (was 30 min) | the two-step-fill build of 18 Nov |
+| ESP32 #1 | `web v.4 (2026-12-03c Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe)`; `FW_VERSION` `web v.4 (2026-12-03c)` | the same, flashed over USB by the owner ≈15:37 on 3 Dec; slot `app0` |
+| ESP32 #2 | idle self-heal 24 h; the `BANK,*` handshake; `woFillDry` / `INFO,DOSE_SKIPPED` (§29.15.19) | updated by the owner on 3 Dec (not in the report; a pump test with `BANK,UP` confirms it) |
 | Nano | comment change only (the 3-layer recovery ladder is ESP1's) | the 17 Nov build |
-| Partition table (ESP32 #1) | `min_spiffs.csv`: two app slots | `huge_app.csv`: one slot |
-| Database rules | `deviceUids` and `/firmware` added (3 Dec) | the rules deployed on 2 Dec |
-| Website | `SITE_RELEASE 2026-12-02.2` | an earlier release (see `Website_Reference_FINAL.md`) |
-| Wiring | GPIO32 → Nano RESET, GPIO14 → ESP32 #2 EN, both optional | not fitted |
+| Partition table (ESP32 #1) | `min_spiffs.csv`: two app slots | the same (came with the USB flash) |
+| Database rules | `deviceUids` and `/firmware` added (3 Dec) | **deployed 3 Dec ≈15:00** |
+| Website | `SITE_RELEASE 2026-12-03.1` | an earlier release (see `Website_Reference_FINAL.md`) |
+| Wiring | ESP32 #2 on the permanent supply, GPIO4 → bank only; GPIO14 → ESP32 #2 EN through a 2N2222 (**required**); GPIO32 → Nano RESET (optional) | GPIO14 plain wire, GPIO32 through a 2N2222 (owner, 3 Dec) |
 
-The firmware name still says "water learn shadow" although learning now acts (§29.15.9). The name was deliberately
-not changed before the first flash; bump it then, together with `Website_Dev/planb-real-check.js`'s R2 check.
+The firmware name was changed on 3 Dec with the bank-power work ("water learn shadow" → "water learn", which it has
+been since §29.15.9) and again with the reservoir probe ("+ res probe"); `planb-real-check.js` R2 checks it.
 
 | Date | Change | Board(s) | Section |
 | --- | --- | --- | --- |
@@ -5902,6 +5925,9 @@ not changed before the first flash; bump it then, together with `Website_Dev/pla
 | 3 Dec | Three Firebase device accounts | ESP1 | §29.15.12 |
 | 3 Dec | Over-the-air update of ESP32 #1 | ESP1, tools | §29.15.13 |
 | 3 Dec | Rules: `deviceUids` and `/firmware` | rules | §29.15.14 |
+| 3 Dec | GPIO4 = actuator bank, OFF at idle; ESP32 #2 permanent, EN-reset only (no power-cycle); 2N2222 on GPIO14 | ESP1, ESP2, wiring | §29.15.18 |
+| 3 Dec | Reservoir probe: a low reservoir reading no longer refuses a run | ESP1, ESP2, website | §29.15.19 |
+| 3 Dec | First over-the-air tests on the rig; rules deployed; the Firebase hard rule | rig, rules | §29.15.20 |
 
 ### 29.15.1. 20 Nov: link fix (why reports came every 30 min to hours)
 
@@ -5963,6 +5989,10 @@ so the three fit in the window. ESP1 goes into its quiet "busy" link mode from 1
   43–44 while a page is open. Commands, the emergency stop included, are still read every 3 s.
 
 ### 29.15.7. 2 Dec: ESP32 #2 always powered, and two reset lines
+
+> **Superseded in part on 3 Dec 2026 (§29.15.18):** ESP32 #2 moved onto the permanent supply, GPIO4 now feeds only
+> the actuator bank and is OFF at idle, the power-cycle rung is gone (EN resets only), and GPIO14 goes through a
+> 2N2222. The text below describes the 2 Dec build.
 
 - **ESP32 #2 is powered all the time** (`ESP2_ALWAYS_ON` in ESP1). The idle power-down of §18.8 is retired, so a forced
   run no longer waits for ESP32 #2 to boot. **GPIO4 is still the emergency stop**: `force` (MODE+BACK, a frozen ESP32 #2)
@@ -6078,7 +6108,7 @@ The owner: *"I must be able to add atleast 3 device uid the system can recognize
 - **Who can start one:** today only the owner's Firebase command-line login, because the rules' list of command types
   does not include `FW_UPDATE`. A website button would need it added there, for the owner only.
 
-### 29.15.14. Database rules (3 Dec; not deployed)
+### 29.15.14. Database rules (3 Dec; deployed 3 Dec ≈15:00)
 
 - **`deviceUids`**: any uid set to `true` there gets the device's access, alongside the original device uid. **Widening
   only**: with no list at all the rules give exactly what they gave on 2 Dec. Only the owner may edit the list (a device
@@ -6107,17 +6137,120 @@ The owner: *"I must be able to add atleast 3 device uid the system can recognize
 | ESP32 #2 unit tests and build | 86/86 (laptop, 3 Dec morning) |
 | Database rules against the emulator (`test:rules-emu`) | 66/66 |
 | The real ESP32 #1 firmware against the emulator and the real rules (`test:realfw`) | 30/30, 288 report fields |
+| Bank power with the real ESP32 #1 **and** ESP32 #2 firmware (`test:bank`, §29.15.18) | see §29.15.18 |
 | Water learning end to end with a calibration (`test:waterlearn`) | 33/33 |
 | The publisher on the real build | 61 pieces, decoded back and MD5 matched |
 
 Not checked: anything on the rig itself, an update on a real board, the two new wires.
 
-### 29.15.17. Waiting on the owner
+### 29.15.17. Waiting on the owner (evening, 3 Dec 2026)
 
-1. Deploy the database rules (§29.15.14).
-2. Put each device account's uid in `deviceUids`.
-3. Deploy the website (`SITE_RELEASE 2026-12-02.2`).
-4. Flash **ESP32 #1 and ESP32 #2 over USB** (`ESP1/FLASH_ESP1.cmd`), then `ESP1/AFTER_FLASHING.txt`. Never `erase_flash`.
-5. Measure `k0` and field capacity per column; check the nutrient pumps before the first dosed batch (§29.15.9).
-6. Fit the two wires when convenient (§29.15.7).
-7. Before the first over-the-air update: bump `FW_VERSION`, publish, and be able to reach the rig that day (§29.15.13).
+Done on 3 Dec: the database rules deployed; ESP32 #1 (and, by the owner's account, ESP32 #2) flashed over USB; the
+owner's own operator account on the website.
+
+1. Put each extra device account's uid in `deviceUids` (only when a slot 2 or 3 account is used).
+2. Deploy the website (`SITE_RELEASE 2026-12-03.1`).
+3. Move ESP32 #2 onto the permanent supply if not yet done (GPIO4 relay → PCF8575 + relay board only), and replace the
+   plain GPIO14 wire with the 2N2222 (`ESP1/WIRING_CHANGES_2026-12-03.txt`, §29.15.18).
+4. Improve the rig's Wi-Fi to better than −70 dBm before relying on an over-the-air update (§29.15.20).
+5. Decide the over-the-air time limit: per update, 5 minutes to 5 hours, from the website (proposed, §29.15.20).
+6. Measure `k0` and field capacity per column; check the nutrient pumps before the first dosed batch (§29.15.9).
+7. Later: the website's About tab with the build version `v 4.RRR.YY.MM.DD` (§29.15.20); ESP32 #2 and Nano updates
+   through ESP32 #1 (not started).
+
+### 29.15.18. 3 Dec: GPIO4 off at idle, ESP32 #2 never power-cycled
+
+**Why.** The owner, 3 Dec 2026: *"GPIO4 must be off at idle_state; the only time it is on is when it is used"* and
+*"ESP2 is powered all the time and the power is not controlled, but the reset from the ESP1. Remove the power cycle
+logic of ESP2 and all correlating to it."* The same day ESP32 #2 stopped taking a USB upload once the GPIO14 → EN wire
+was fitted (ESP32 #1 and the Nano still uploaded fine).
+
+**Wiring** (`ESP1/WIRING_CHANGES_2026-12-03.txt`):
+- ESP32 #2 on the permanent supply. The GPIO4 relay feeds only the actuator bank: the PCF8575 and the relay board.
+- GPIO14 → ESP32 #2 EN through a 2N2222 (base 1 k from GPIO14 + 10 k to GND, collector → EN, emitter → GND), the same
+  circuit as GPIO32 → Nano RESET. With the plain wire, an unpowered ESP32 #1 clamps EN to about 1 V through its pin's
+  protection diode, so ESP32 #2 sits in reset and cannot be uploaded. Until the transistor is fitted: unplug the wire
+  for the upload, or keep ESP32 #1 powered and running.
+
+**ESP32 #1** (`web v.4 (2026-12-03b …)`, since §29.15.19 `2026-12-03c`):
+- `ESP2_PWR_PIN` / `esp2SetPower()` became `BANK_PWR_PIN` / `bankSetPower()`; `ESP2_ALWAYS_ON`, the power-cycle
+  (`esp2PowerCycle`, `POWER_CYCLE_OFF_MS`) and the Testing prime delay are gone.
+- GPIO4 OFF in IDLE_STATE; ON for a run, a pump exercise or website pump test, Testing / website pulse or hold,
+  Calibration, a held fault, the backup-battery hold. Sensor Diag and DIAG_SWEEP no longer power anything (§18.8).
+- Relay-moving frames wait for `esp2Ready()` (ESP2 answering, bank powered, `BANK,UP` received); the dispatch moved
+  from `READY` to `BANK,UP`. `BANK,ON` is repeated each second until answered; 8 s with no answer fails the job with
+  "the relay board never powered up" (`ESP2_NO_READY|BANK`).
+- Recovery: `RESET_SELF` → EN pulse → `esp2HardReset()` (bank cut + EN pulse + STARTUP_SYNC, 5 per episode) →
+  `ESP2_COMM_LOST` + one EN reset every 20 min (§18.9.3). The EN pulse works with either wiring: LOW 5 ms, HIGH 5 ms,
+  released.
+- The idle poll only sends `STATUS_REQ`. STARTUP_SYNC tells ESP32 #2 `BANK,OFF`, so an ESP32 #1 reboot stops any job.
+- Report: `diagnostics.esp2.powered` is always true; new `bankPowered` and `bankUp`. HEALTH line `|ESP2:on|BANK:off`.
+
+**ESP32 #2:** `BANK,ON` → waits for the PCF8575 (100 ms, then every 50 ms, up to 3 s) → all-OFF → `BANK,UP` (or
+`BANK,FAIL` + `PCF_FAIL`). `BANK,OFF` stops any job (`stopAllCmd()`) and forgets the chip's outputs. While the bank
+is off the PCF8575 health check is skipped, and relay commands are refused with `BUSY,BANK_OFF`.
+
+**Flash both boards together.** An old ESP32 #2 never answers `BANK,UP`; an old ESP32 #1 never sends `BANK,ON`.
+
+**Checked** (on JohnbPC, not on the rig): both device builds; `Website_Dev/bank-check.js` (`npm run test:bank`) runs
+the real ESP32 #1 and ESP32 #2 firmware together: idle with the bank off; a website pump test (`BANK,ON` → `BANK,UP` →
+`EXERCISE` → bank off ~10 s later); a forced run dispatched only after `BANK,UP`; the E-stop cutting GPIO4 with ESP32 #2
+staying up; and a frozen ESP32 #2 cured by the EN reset with no power-cycle (≈136 s from freeze to recovered). The
+harness simulates the relay board's supply (`run/esp2/bank`) and EN (open-drain LOW on GPIO14 restarts the ESP32 #2
+program).
+
+### 29.15.19. 3 Dec: the reservoir probe — a low reservoir reading no longer refuses a run
+
+**Why.** The owner: condensation fills the reservoir's ultrasonic head and it reads the tank **empty**, early mornings
+above all. *"Try and pump regardless, see if the water rises from the mix tank then continue pumping; if the water stops
+rising then conclude the tank is empty."* For fertigation: **skip the dose if the fill ran dry.**
+
+- **ESP32 #1 `web v.4 (2026-12-03c)`:** the three reservoir-low refusals are gone (scheduled `RES_LOW_PROBE`, LCD/web
+  forced `FORCE|RES_LOW_PROBE` are now notes, not refusals), and there is no `RES_LOW` SMS any more. Report:
+  `system.resProbe = true`. `INFO,DOSE_SKIPPED` clears the run's fertigation flag, so the column is not stamped fed.
+- **ESP32 #2:** decides with its existing `RES_EMPTY` window (no rise in the mixing tank → the reservoir is empty), plus
+  `woFillDry` → `INFO,DOSE_SKIPPED` (no dose, mix, EC/pH or flush; deliver what came in) and an end-of-fill check
+  (`ewEmptyAtEnd`) so a short fill on an empty tank cannot run dry twice.
+- **Website `SITE_RELEASE 2026-12-03.1`:** the reservoir warnings are worded by `system.resProbe`. Not deployed.
+- **Harness:** the PC stand-in for ESP32 #2 could not run an AC pump before this (web v.3's relay map); fixed, with
+  `test:probe` (`Website_Dev/probe-check.js`).
+- **Not proven on the rig:** how wrong a wet head reads, and whether it ever reads high. `CLAUDE.md` Rule 6h.
+
+### 29.15.20. 3 Dec evening: the first over-the-air tests on the rig; the Firebase hard rule
+
+**On the rig** (ESP32 #1 `web v.4 (2026-12-03c)`, flashed over USB by the owner ≈15:37):
+
+| Test | Result |
+| --- | --- |
+| Rules deployed (`firebase deploy --only database`, owner's instruction, ≈15:00) | live; the device can read `/firmware` |
+| `FW_UPDATE` naming the running version | `rejected` `ALREADY_RUNNING` (queued 15:43, answered 15:47) |
+| `FW_UPDATE` with nothing published | `accepted`, then `failed` `NOT_PUBLISHED: /firmware/manifest is empty` (15:54 → 16:04) |
+| A real update to `web v.4 (2026-12-03d)`: the same code, the version only; 1,499,824 bytes, 31 × 65,536 base64 pieces | the manifest accepted, slot `app1` begun, pieces 1–4 received (1–3½ min each), then `failed` `TIMEOUT: not finished in 20 minutes`; the rig stayed on `…03c` in `app0`, unharmed |
+
+The cause is the link, not the code: the Wi-Fi read −74 to −88 dBm, a command took ~3 minutes to be picked up (designed:
+3 s) and each 64 KB piece 1–3½ minutes (≈16 KB/min; the whole image would need ≈2 h). Not yet proven on hardware: the
+commit, the restart and the slot flip. The published image and the temporary files were removed afterwards.
+
+**What the download is.** ESP32 #1's image only (≈1.43 MB, 1.95 MB as base64; the slot holds 1,966,080 bytes). ESP32 #2
+and the Nano are still flashed over USB at the rig, so an over-the-air ESP32 #1 update must keep speaking exactly what
+they run (e.g. the `BANK,*` handshake). ESP32 #2 / Nano updates through ESP32 #1 were discussed and deferred.
+
+**The 20-minute limit** is `OTA_MAX_MS` in `ESP1/src/main.cpp`, counted from the moment ESP32 #1 takes the request. The
+owner wants it adjustable from the website, **5 minutes to 5 hours**; proposed: a `maxMinutes` in each `FW_UPDATE`,
+clamped by the rig, operator-only in the rules, with an owner-only "Firmware update" card. Not built yet.
+
+**Recommendation** (to the owner, 3 Dec): improve the Wi-Fi first (better than −70 dBm); until then use USB for real
+changes; run `npm run test:ota` (the full download on the PC, `Website_Dev/ota-check.js`) to the end before the next
+attempt; make every first update after a change a version-only one; publish with `--chunk 65536`.
+
+**The Firebase hard rule (`CLAUDE.md` Rule 0).** The owner, 3 Dec: a Firebase change that could disconnect the rig
+(rules, authentication and device accounts, the API key, what the rig reads under `/irrigation`, `/deviceUids`,
+`/firmware`, a remote restart or update, moving the project) is not pushed unless the owner forces that push, every
+time, or has released the rule for the day with a code word. The word is stored nowhere: a hidden
+`.firebase-guard/` holds a salt and a public key, and a day's release is a signature only the word can make. It binds
+Claude sessions; it is not access control. Never copy `.firebase-guard/` anywhere public.
+
+**Also on 3 Dec:** the owner's own operator account on the live website (name "Owner"), listed in the `operators`
+registry, made with `Website_Dev/make-owner-operator.js` (the sign-in is created the website's way, with a random
+password nobody sees, and a reset email lets the owner choose theirs). The website's **About** tab with a build version
+`v 4.RRR.YY.MM.DD` (RRR = the count of website releases, 11 at `2026-12-03.1`) was designed and postponed.

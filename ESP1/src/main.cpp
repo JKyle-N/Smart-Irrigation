@@ -96,10 +96,15 @@ static inline unsigned long nzMs(unsigned long t) { return t ? t : 1UL; }
 #define BTN_ENTER     13
 #define BTN_BACK      15
 #define BTN_MODE       2
-#define ESP2_PWR_PIN   4        // ESP2 power relay (active HIGH)
-#define ESP2_EN_PIN   14        // ESP2 EN (reset), 2 Dec 2026. Open-drain: LOW resets ESP2, released = high-Z.
-                                // Same 3.3 V domain as ESP1, and ESP2's board already has the 10k pull-up and
-                                // 100 nF on EN, so no transistor and no divider -- unlike the Nano's 5 V RESET.
+#define BANK_PWR_PIN   4        // ACTUATOR BANK supply relay (active HIGH): the PCF8575 + the relay board, NOT
+                                // ESP2. OFF whenever the rig is idle, ON only while the bank is used (3 Dec 2026).
+#define ESP2_EN_PIN   14        // ESP2 EN (reset), 2 Dec 2026. The ONLY way ESP1 restarts ESP2 (ESP2 is on
+                                // permanent power since 3 Dec 2026; its supply is never switched). Parked
+                                // high-impedance. The pulse works with either wiring -- a plain wire to EN or the
+                                // recommended 2N2222 (base 1k from here + 10k to GND, collector to EN, emitter to
+                                // GND) -- see esp2EnResetPulse(). With a plain wire an UNPOWERED ESP1 clamps ESP2's
+                                // EN low through its pin's protection diode, which stops ESP2 booting or taking a
+                                // USB upload; the transistor removes that, so it is the wiring to use.
 #define NANO_RST_PIN  32        // Nano RESET, rung 3 (2 Dec 2026). HIGH = reset asserted (low-side
                                 // transistor; the Nano's RESET sits at 5 V and ESP32 pins are not 5 V
                                 // tolerant, so it is NEVER wired straight here). See include/nano_reset.h.
@@ -239,7 +244,7 @@ float fertGap = 30.0f;                        // mg/kg below target -> fertigate
 
 /* ---- AC supply window for ESP2's PZEM check (2026-11-14) ------------------ *
  * Whole volts; LCD Settings > AC Voltage, website System tab (SET_AC_VOLT); NVS "acvlo"/"acvhi". ESP1 is
- * the owner and sends it to ESP2 as SET_CAL,PZEM_V on every ESP2 power-up and on every change (see
+ * the owner and sends it to ESP2 as SET_CAL,PZEM_V on every ESP2 boot (READY) and on every change (see
  * setAcVoltWindow / pushAcVoltToEsp2). Defaults and the accepted range live in pure_math.h.            */
 int acVMin = AC_V_DEFAULT_LOW, acVMax = AC_V_DEFAULT_HIGH;
 // AC pump current limits, tenths of an amp (LCD Settings > AC Current, website System tab (SET_AC_AMP, 2026-11-16);
@@ -423,6 +428,9 @@ const float RES_LOW_PCT      = RES_FILTER_PCT;
 // raised to RES_PAUSE_MAX_PCT (LCD Settings > Thresholds, website System tab: SET_THRESH thRes; NVS "rpause"), never
 // set lower, because the ultrasonic can't see the water under the filter. ESP2's own empty check during a fill
 // (RES_EMPTY, at RES_FILTER_PCT) is unchanged.
+// 3 Dec 2026 -- RESERVOIR PROBE: under the pause a run is no longer refused. Condensation on the ultrasonic head reads
+// the tank empty (the owner, early mornings above all), so the run starts and ESP2's RES_EMPTY window -- does the mixing
+// tank rise? -- decides. The pause is now "below this, the run checks the water is really there". See controlTick.
 int resPausePct = (int)RES_LOW_PCT;
 static float resPauseLevel() { return (float)clampi(resPausePct, (int)RES_LOW_PCT, RES_PAUSE_MAX_PCT); }
 const float MIX_TARGET_PCT   = 70.0f;   // mixing tank fill target          [TBD]
@@ -505,7 +513,7 @@ const float    MAIN_OFFSET_A     = 0.0f;         // no-load reading, subtracted 
 const float    MAIN_BUS_FACTOR   = 1.000f;       // meter V / INA V                               [MEASURE]
 const bool     MAIN_INVERT       = false;        // true if IN+/IN- are wired reversed
 const unsigned long PWR_INA_READ_MS = 2000;      // read cadence once found; re-probe uses SEC_RETRY_MS
-const unsigned long ESP2_BATT_RETURN_WAIT_MS = 4000;  // keep ESP2 powered for its secondary->main return
+const unsigned long ESP2_BATT_RETURN_WAIT_MS = 4000;  // keep the bank powered for ESP2's secondary->main return
                                                       // (1 s delay + <=0.8 s handshake + 0.5 s settle + margin)
 /* Battery-switch reset protection. A switch whose hold-up fails resets the controllers; each such
  * reset is a STRIKE. BSW_LATCH_STRIKES within BSW_WINDOW_S latches the switch fault, which blocks
@@ -595,50 +603,40 @@ const uint8_t       GARBAGE_LIMIT         = 5;       // consecutive (spec sec.18
 // The OLD rung 3 (PCF8575 P17 -> transistor -> RESET) is still gone -- P17 is the master actuator cutoff
 // (sec.19.4.8). The new one is ESP1's own GPIO32. See include/nano_reset.h and escalateNanoRecovery().
 
-/* ---- ESP2 power model: ALWAYS ON since 2 Dec 2026 (was OFF during idle, sec.18.8) *
- * ESP2 used to be unpowered in IDLE_STATE and powered ON only for startup validation, a scheduled run
- * (warm-up -> READY -> work order -> OFF), Testing and recovery. Since 2 Dec 2026 it simply stays on, so
- * the warm-up wait below is only reached after a reset rung or a power-cycle -- not on every run.
- * The HW Nano reset no longer involves ESP2 at all: it is ESP1 GPIO32 (include/nano_reset.h).            */
-const unsigned long ESP2_WARMUP_TIMEOUT_MS = 8000;   // ESP2 cold-boot -> READY budget
-// Recovery ladder (3 rungs since 2 Dec 2026): RESET_SELF -> an EN pulse on ESP2_EN_PIN -> the relay
-// power-cycle. The EN rung is preferred over the relay because it leaves the PCF8575 powered. This is the
-// RESET_SELF -> READY budget; if ESP2 stays dark past it we escalate to esp2PowerCycle() (sec.18.9).
-const unsigned long ESP2_SOFT_RESET_TIMEOUT_MS = 10000;  // ESP2 cold-boot 8s + margin for frame/stopAll
-
-/* ---- ESP2 ALWAYS ON (2 Dec 2026) ----------------------------------------- *
- * The owner, 2 Dec 2026: "esp2 is powered on all the time, emergency stop is not necessarily turning off the
- * esp2 all together. Esp1 instead controls the reset of the esp2 just incase of freezing."
+/* ---- POWER MODEL (3 Dec 2026): ESP2 PERMANENT, ACTUATOR BANK SWITCHED -------- *
+ * The owner, 3 Dec 2026: "GPIO4 must be off at idle_state; the only time it is on is when it is used" and
+ * "ESP2 is powered all the time and the power is not controlled, but the reset from the ESP1. Remove the power
+ * cycle logic of ESP2 and all correlating to it; it must be based on the wired reset to the ESP2."
  *
- * So ESP2 keeps its power in normal operation (sec.18.8's OFF-during-idle is retired) and a freeze is cured by
- * pulsing ESP2_EN_PIN instead of dropping its supply. Two things are deliberately KEPT:
- *
- *  1. GPIO4 still cuts on `force`. esp2SetPower(false, true) is the E-stop and the frozen-ESP2 backstop, and it
- *     is the only thing that makes the actuator bank hardware-dead: the relay feeds ESP2 *and* the PCF8575, so
- *     cutting it drops P17, the master actuator cutoff (sec.19.4.8), whatever ESP2's firmware is doing.
- *     An EN reset does NOT do that -- the PCF8575 keeps its own power and holds its outputs until ESP2 reboots
- *     and re-initialises it (~2-8 s). That is fine for a freeze; it is not a substitute for an emergency stop.
- *     If ESP2 is ever moved onto permanent power so the relay feeds ONLY the PCF8575, this code needs no change
- *     and the E-stop regains full hardware authority while ESP2 stays alive to report it.
- *  2. setup() still parks GPIO4 LOW, so an ESP1 reboot continues to leave the actuators dead until
- *     STARTUP_SYNC deliberately powers the bank up. Always-on means "never cut for power saving", not
- *     "powered before anyone has checked the rig".
- *
- * Set ESP2_ALWAYS_ON to 0 to return to the OFF-during-idle model; nothing else needs touching. */
-#ifndef ESP2_ALWAYS_ON
-#define ESP2_ALWAYS_ON 1
-#endif
+ *  - ESP2 sits on permanent power. Nothing in this firmware switches it, ever. A frozen ESP2 is restarted
+ *    through ESP2_EN_PIN (GPIO14): RESET_SELF first, then an EN pulse, then capped EN-reset retries, then the
+ *    20-min slow retry -- every hard rung is the wired reset (sec.18.9).
+ *  - GPIO4 (BANK_PWR_PIN) feeds the ACTUATOR BANK only: the PCF8575 and the relay board. It is OFF in
+ *    IDLE_STATE and ON only while something uses the bank: a run, a pump exercise or website pump test, LCD
+ *    Testing or a website pulse / manual hold, Calibration (its primes), a held fault waiting for RESUME, and
+ *    the backup-battery hold (P0 lives on the PCF8575). bankSetPower(false) is called wherever that use ends.
+ *  - After GPIO4 goes on ESP1 sends BANK,ON; ESP2 waits for the PCF8575 to answer, writes all-OFF and replies
+ *    BANK,UP. Nothing that moves a relay is sent before BANK,UP (esp2Ready()). Cutting GPIO4 sends BANK,OFF.
+ *  - The E-stop still cuts GPIO4 at once (bankSetPower(false, true)) -- and since ESP2 is no longer on that
+ *    relay, the actuator bank goes hardware-dead while ESP2 stays alive to report it.
+ *  - setup() parks GPIO4 LOW: an ESP1 reboot leaves the bank dead and tells ESP2 so (BANK,OFF).            */
+const unsigned long BANK_WARMUP_TIMEOUT_MS = 8000;   // GPIO4 on -> BANK,UP budget (ESP2 gives the chip 3 s)
+const unsigned long BANK_ASK_MS            = 1000;   // repeat BANK,ON this often until BANK,UP (a frame can be lost)
+// Recovery ladder (sec.18.9): RESET_SELF -> an EN pulse on ESP2_EN_PIN -> capped EN-reset retries through
+// STARTUP_SYNC (esp2HardReset) -> ESP2_COMM_LOST + one EN reset every 20 min. This is the budget each rung
+// gets for ESP2's READY before the next one.
+const unsigned long ESP2_SOFT_RESET_TIMEOUT_MS = 10000;  // ESP2 boot ~2 s + margin for frame/stopAll
 const unsigned long ESP2_EN_PULSE_MS = 5;        // EN low; ESP2's 100 nF/10k makes anything over ~1 ms certain
-// Comm-recovery workaround (sec.18.9): power-cycling ESP2 can't fix a wedged ESP1 UART RX or a broken link,
-// so cap the fast power-cycles, then latch ESP2_COMM_LOST and fall back to a gentle slow-retry (no relay
-// hammering). Every attempt also re-inits ESP1's own UART (esp2ReinitUart), the one side cycling ESP2 misses.
-const uint8_t       ESP2_MAX_FAST_CYCLES = 5;        // fast power-cycles in an episode before giving up
-const unsigned long ESP2_SLOW_RETRY_MS   = 1200000;  // then one gentle cycle every 20 min until it recovers
+// Comm-recovery workaround (sec.18.9): resetting ESP2 can't fix a wedged ESP1 UART RX or a broken link, so cap
+// the fast EN resets, then latch ESP2_COMM_LOST and fall back to a gentle slow-retry. Every attempt also
+// re-inits ESP1's own UART (esp2ReinitUart), the one side resetting ESP2 misses.
+const uint8_t       ESP2_MAX_HW_RESETS = 5;        // fast EN resets in an episode before giving up
+const unsigned long ESP2_SLOW_RETRY_MS   = 1200000;  // then one gentle EN reset every 20 min until it recovers
 
 /* ---- Preventive pump exercise (spec sec.14.9.1 / 19.4.2) ----------------- *
- * MOVED to ESP1: with ESP2 OFF during idle it loses millis() each power-down and
+ * MOVED to ESP1 (when ESP2 was still powered down at idle and lost millis() each time) and
  * could never reach the 2-day mark, so ESP1 (always on, RTC) owns the schedule --
- * it powers ESP2 up on demand, sends EXERCISE,<pump>, and powers it back off.
+ * it powers the actuator bank on demand, sends EXERCISE,<pump>, and cuts the bank again.
  * A real irrigation/fertigation run also counts as exercise (resets the timer).  */
 const unsigned long PUMP_EXERCISE_INTERVAL_MS = 172800000UL;  // 2 days
 /* ---- Preventive pump exercise: operator switch + run length --------------- *
@@ -894,51 +892,55 @@ bool esp2Available = false;
 unsigned long lastEsp2Ms = 0;
 uint8_t       silenceProbes  = 0;    // consecutive unanswered STATUS_REQ probes (silence confirmation)
 unsigned long silenceProbeMs = 0;    // last silence-probe send time
-uint8_t esp2PowerCycles = 0;
+uint8_t esp2HwResetsToday = 0;
 unsigned long lastRecoveryMs = 0;
-unsigned long esp2OffMs = 0;     // timestamp ESP2 power was cut, for the power-cycle OFF hold
-const unsigned long POWER_CYCLE_OFF_MS = 3500;   // hold ESP2 relay OFF long enough for its rail to fully
-                                                 // discharge -> clean power-on-reset (a short off can leave a
-                                                 // half-reset ESP2 that only a manual EN clears; boot-hang fix)
-// Recovery escalation ladder: RESET_SELF, then an EN reset (2 Dec 2026), then the power-cycle as the last
-// resort -- it is the only rung that drops the PCF8575 with it, which is why it stays last (sec.18.9).
+// Recovery escalation ladder: RESET_SELF, then an EN reset, then capped EN-reset retries (sec.18.9). ESP2's
+// supply is never switched; a hard rung also cuts the actuator bank, because a silent ESP2 is not trusted
+// with relays that have power.
 bool esp2SoftResetTried = false; // soft reset already attempted this recovery episode
 bool esp2EnResetTried = false;   // ...and the EN hardware reset (rung 2 of 3, 2 Dec 2026)
 volatile uint16_t esp2EnResets = 0;  // EN pulses since boot (diagnostics: proves the GPIO14 wire works);
                                  // written on core 1, read on core 0 for the report -- aligned, so atomic
 unsigned long esp2RecoverMs = 0; // when RESET_SELF was sent (soft-reset READY-wait timeout reference)
-uint8_t       esp2FastCycles  = 0;      // power-cycles in the current comm-failure episode (cap: sec.18.9)
+uint8_t       esp2HwResetsEpisode  = 0;      // EN resets in the current comm-failure episode (cap: sec.18.9)
 bool          esp2CommLost    = false;  // latched after the fast cap; slow-retry owns recovery (not the fast loop)
 unsigned long esp2SlowRetryMs = 0;      // last gentle slow-retry attempt while esp2CommLost
 
-/* ---- ESP2 power lifecycle (ALWAYS ON since 2 Dec 2026; see ESP2 ALWAYS ON above) -- *
- * esp2Powered  : current relay state mirror (avoids redundant digitalWrites + lets
- *                callers reason about power without reading the pin).
- * pendingRun   : a column run waiting for ESP2 to finish booting (warm-up phase).
- * esp2WarmupMs : start of the current warm-up wait (READY budget).                  */
-bool esp2Powered = false;
+/* ---- Actuator bank lifecycle (3 Dec 2026; see POWER MODEL above) ---------------- *
+ * bankPowered  : GPIO4 relay state mirror (avoids redundant digitalWrites + lets callers reason about it).
+ * bankUp       : ESP2 answered BANK,UP for this power-up: the PCF8575 answers and is all-OFF. Relay-moving
+ *                frames wait for it (esp2Ready()).
+ * pendingRun   : a column run waiting for the bank to come up.
+ * esp2WarmupMs : start of the current bank warm-up wait (BANK,UP budget).                                  */
+bool bankPowered = false;
+bool bankUp = false;
+bool bankFailed = false;                  // ESP2 said BANK,FAIL for this power-up: stop asking
+unsigned long bankAskMs = 0;              // last BANK,ON sent
 struct PendingRun { bool active; int colIdx; bool fertigate; int8_t window; };
 PendingRun pendingRun = { false, -1, false, -1 };
 unsigned long esp2WarmupMs = 0;
-// Minimum ESP2 on-time + periodic idle heartbeat poll (so a too-brief power-up can't leave ESP2 unable to
-// boot/ACK, and ESP2 is proven alive on a cadence while idle). See esp2SetPower() + esp2PowerTick().
-const unsigned long ESP2_MIN_ON_MS          = 10000;   // min continuous ON per power-up (boot+ACK+heartbeat)
-const unsigned long ESP2_IDLE_POLL_DAY_MS   = 600000;  // idle heartbeat poll cadence, day  (10 min)
-const unsigned long ESP2_IDLE_POLL_NIGHT_MS = 3600000; // idle heartbeat poll cadence, night (1 h)
-const unsigned long ESP2_POLL_TIMEOUT_MS    = 12000;   // boot+reply window for an idle poll (> min-on)
-unsigned long esp2OnMs = 0;                            // when ESP2 was powered on (min-on reference)
-bool          esp2OffPending = false;                 // a graceful off is waiting out the min-on
-unsigned long esp2OffAt = 0;
-bool          esp2PollActive = false;                 // an idle heartbeat poll is in progress
+// ESP2 is ready for a relay-moving frame: it is talking, and the bank it drives has power and answered.
+static inline bool esp2Ready() { return esp2Available && bankPowered && bankUp; }
+// Minimum bank on-time (stops relay chatter when one use follows another) + the idle link poll (ESP2 is
+// proven alive on a cadence while idle). See bankSetPower() + bankTick().
+const unsigned long BANK_MIN_ON_MS          = 10000;   // min continuous ON per bank power-up
+const unsigned long ESP2_IDLE_POLL_DAY_MS   = 600000;  // idle link poll cadence, day  (10 min of silence)
+const unsigned long ESP2_IDLE_POLL_NIGHT_MS = 3600000; // idle link poll cadence, night (1 h of silence)
+const unsigned long ESP2_POLL_TIMEOUT_MS    = 12000;   // reply window for an idle link poll
+unsigned long bankOnMs = 0;                            // when the bank was powered on (min-on reference)
+bool          bankOffPending = false;                 // a graceful off is waiting out the min-on
+unsigned long bankOffAt = 0;
+bool          esp2PollActive = false;                 // an idle link poll is in progress
 unsigned long esp2PollStartMs = 0;
+unsigned long esp2PollSeenMs = 0;                     // lastEsp2Ms when the poll started (any newer frame = alive)
 bool testArmPending = false;     // Testing: TEST,ENTER deferred until ESP2 READY (sec.18.10.8.1)
-// Testing arming robustness: ESP2 is cold-booted by the GPIO4 relay on entry, so its single
-// boot READY can be lost. We PRIME (let ESP2 boot) then re-send TEST,ENTER until ESP2 confirms
-// with ACK,TEST,ENTER. esp2TestArmed gates the LCD + stops the retries.
+// Testing arming robustness: entering Testing powers the actuator bank; once ESP2 says BANK,UP we
+// re-send TEST,ENTER until ESP2 confirms with ACK,TEST,ENTER (one frame can be lost).
+// esp2TestArmed gates the LCD + stops the retries.
 bool esp2TestArmed = false;      // ESP2 has confirmed it is in TEST mode (ACK,TEST,ENTER)
 unsigned long lastTestArmMs = 0; // last TEST,ENTER (re)send
 uint8_t testArmTries = 0;        // sends since entering Testing (for a NO-ACK link hint)
-const unsigned long TEST_PRIME_MS     = 2000;  // GPIO4 power-on -> let ESP2 boot before arming
+
 const unsigned long TEST_ARM_RETRY_MS = 1000;  // re-send TEST,ENTER this often until ACK
 const uint8_t       TEST_ARM_NOACK_HINT = 5;   // sends w/o ACK (ESP2 alive) -> suspect ESP1->ESP2 link
 const uint8_t       TEST_ARM_MAX_TRIES  = 20;  // stop re-sending after this (link likely broken; no log spam)
@@ -1385,7 +1387,7 @@ QueueHandle_t fbStatusQueue  = NULL;                // core1 -> core0: results t
  * At most OTA_VER_MAX-1 (31) characters, so it is NOT the long name in the report's system.firmware: that one is
  * descriptive and stays as it is. BUMP FW_VERSION FOR EVERY IMAGE YOU PUBLISH; Website_Dev/ota-publish.js reads it out
  * of firmware.bin (the FWID: marker below) so the manifest can never disagree with the image it describes. */
-#define FW_VERSION "web v.4 (2026-12-02d)"
+#define FW_VERSION "web v.4 (2026-12-03c)"
 static const char FW_ID[] = "FWID:" FW_VERSION;     // the publisher's marker; FW_ID + 5 is the version itself
 struct OtaRequest { char id[48]; char want[OTA_VER_MAX]; };   // core 1 -> core 0: FW_UPDATE passed the rig's gate
 struct OtaLogLine { char text[96]; };                          // core 0 -> core 1: an SD log line (logEvent is core 1)
@@ -1712,7 +1714,7 @@ struct TelemetrySnapshot {
   // Diagnostics mirrored for the dashboard's diagnostics panel. All core-1 owned, so none of it may
   // be read directly by the core-0 uploader -- lastFault especially: it is a String on core 1, and
   // reading one across cores can catch a freed buffer mid-reassign.
-  bool     esp2Avail, esp2Pwr, esp2Lost;
+  bool     esp2Avail, esp2Pwr, esp2Lost, bankUp_;   // esp2Pwr = the actuator bank's GPIO4 (ESP2 itself is never switched)
   unsigned long esp2AgeMs, nanoAgeMs, gsmHealthAgeMs;
   bool     pendRun, pendEx;
   int      pendExIdx;
@@ -1925,7 +1927,7 @@ bool  bswEstopRestore = false;                     // boot: an E-stop's own cut 
 unsigned long bswCutMs = 0;                        // a stop was journaled (bswNoteCut); cleared once we survive it
 char  bswCmdSaved[48] = "";                        // dashboard command id on flash while the boards can be reset
 bool  esp2OnSecondary = false;                     // ESP2 reported INFO,BATT,SECONDARY (boards isolated)
-unsigned long esp2BattWaitUntil = 0;               // ESP2 power-off held for the secondary->main return
+unsigned long bankBattWaitUntil = 0;               // bank power-off held for the secondary->main return
 uint8_t  bswPendingDir = 0;        // ESP2 announced a P0 switch not yet confirmed (1 to secondary, 2 to main)
 unsigned long bswPendingMs = 0;
 // "Did anything reboot in the switch?" (2026-11-16, see INFO,BATT,VERIFY). ESP2 only turns the inverter on
@@ -2421,8 +2423,8 @@ String calMsg = "";                        // transient calibration message (e.g
 
 /* ---- Sensor Diag (Settings > Sensor Diag): read-only RAW viewer, all 3 controllers ------ *
  * Nano + ESP1 raw are already on-hand (SensorData raw fields / battery ADC). ESP2's sensors are
- * NOT streamed in normal operation, so the ESP2 pages power ESP2 up and CAL-stream each sensor's
- * raw value in turn (one at a time), reusing the calibration transport. Purely diagnostic.      */
+ * NOT streamed in normal operation, so the ESP2 pages CAL-stream each sensor's raw value in turn
+ * (one at a time), reusing the calibration transport. Purely diagnostic: the actuator bank stays OFF. */
 uint8_t diagPage = 0;
 // 0 Env,1 Tank,2 Soil,3 NPK N/P/K raw,4..6 NPK A/B/C full,7 ESP1,8 ESP2 chem,9 ESP2 pwr,10 flow1,11 flow2
 // Pages 4..6 replaced the old single "NPK chem" row-per-column page: the 7-in-1 reports moisture,
@@ -2438,7 +2440,7 @@ bool          diagEsp2Valid[DIAG_ESP2_N];
 unsigned long diagEsp2Ms[DIAG_ESP2_N];
 int           diagEsp2Idx = -1;            // index currently CAL-streaming (-1 = not streaming)
 unsigned long diagEsp2DwellMs = 0;         // when the current id started streaming
-bool          diagEsp2Streaming = false;   // sweep active (idle + ESP2 powered)
+bool          diagEsp2Streaming = false;   // sweep active (idle; ESP2 is always powered)
 // Non-zero while a dashboard-requested sweep is running: the deadline in millis(). ESP2 is normally
 // OFF at idle, so a remote sweep must be time-boxed and must hand the power back.
 unsigned long diagRemoteUntilMs = 0;
@@ -2666,15 +2668,16 @@ void sendWorkOrder(int c, bool fertigate);
 void sendForceWorkOrder(uint8_t mask, float liters, const float doseMl[3], const char *fbCmdId);
 void dispatchPendingWorkOrder();
 void handleEsp2Response(const String &payload);
-bool esp2PowerCycle();
+bool esp2HardReset();
 void esp2ReinitUart();
 void esp2Escalate();
 void esp2CommRecovered();
 void esp2CommRetryTick();
 void esp1SelfResetOncePerDay(const char *reason);
 void rtcDeadRebootTick();
-void esp2SetPower(bool on, bool force = false);
-void esp2PowerTick();
+void bankSetPower(bool on, bool force = false);
+void bankTick();
+void bankAskUp();
 static void wlTick();                    // WATER LEARNING: the two-hour reading (water_learn.h)
 static void calibBootRestore();          // CALIBRATION BACKUP: restore from the SD card after a wiped flash
 static void calibRestoreTick();          // CALIBRATION BACKUP: the same, for a card that arrives after boot
@@ -2758,7 +2761,7 @@ static void bswStrike(uint8_t dir, const char *by);
 void bswNoteCut(uint8_t kind, int c, int mode);
 void bswCmdJournal();
 void backupTick();
-bool backupHoldsEsp2();
+bool backupHoldsBank();
 const char *bkName(BkState s);
 void bswForgetPending();
 const char *rebootBusyReason();
@@ -2844,10 +2847,9 @@ void setup() {
   // sentinel that no real yyyymmdd can equal (so the first device-loss can always reset).
   if (g_selfResetMagic != SELFRESET_MAGIC) { g_selfResetMagic = SELFRESET_MAGIC; g_lastSelfResetDay = 0xFFFFFFFFu; }
 
-  pinMode(ESP2_PWR_PIN, OUTPUT);
-  digitalWrite(ESP2_PWR_PIN, LOW);          // ESP2 powered off until STARTUP_SYNC
-  esp2Powered = false;                      // KEPT with ESP2_ALWAYS_ON: an ESP1 reboot must leave the
-                                            // actuator bank dead until STARTUP_SYNC powers it deliberately
+  pinMode(BANK_PWR_PIN, OUTPUT);
+  digitalWrite(BANK_PWR_PIN, LOW);          // actuator bank OFF: idle until something uses it
+  bankPowered = false; bankUp = false;      // (STARTUP_SYNC tells ESP2 with BANK,OFF; ESP2 stays powered)
 
   // Nano RESET (rung 3) parked released FIRST: until this runs GPIO32 is high-impedance and only the circuit's
   // 10k gate pulldown keeps the Nano out of reset. Driving it LOW explicitly means the Nano is never held in
@@ -2855,8 +2857,8 @@ void setup() {
   pinMode(NANO_RST_PIN, OUTPUT);
   digitalWrite(NANO_RST_PIN, LOW);          // LOW = transistor off = the Nano's RESET floats up on its pull-up
 
-  // ESP2 EN parked RELEASED. Open-drain means HIGH is high-impedance, so ESP2's own pull-up holds it out of
-  // reset and ESP1 can never drive 3.3 V into a pin that is already pulled up.
+  // ESP2 EN parked RELEASED (high-impedance) -- right for both wirings: with a plain wire ESP2's own pull-up
+  // holds EN high; with the 2N2222 the 10k base resistor to GND holds the transistor off.
   pinMode(ESP2_EN_PIN, OUTPUT_OPEN_DRAIN);
   digitalWrite(ESP2_EN_PIN, HIGH);
 
@@ -3017,7 +3019,7 @@ void loop() {
   g_lastStage = 'b'; backupTick();         // secondary as backup for a critical main (compiled out at 0)
   g_lastStage = 'D'; scheduleTick();
   g_lastStage = 'H'; heartbeatTick();
-  g_lastStage = 'p'; esp2PowerTick();      // ESP2 min-on hold + periodic idle heartbeat poll (sec.18.8)
+  g_lastStage = 'p'; bankTick();      // bank min-on hold + BANK,ON repeats + idle ESP2 link poll (sec.18.8)
   g_lastStage = 'r'; esp2CommRetryTick();  // gentle 20-min retry while ESP2_COMM_LOST is latched (sec.18.9)
   g_lastStage = 'v'; servoRelayTick();     // ESP2 SERVO_REQ -> Nano pump selector; overflow backstop
   g_lastStage = 'n'; nanoPaceTick();       // drive Nano ACTIVE/DAY/NIGHT/FAST interval (A2)
@@ -3071,7 +3073,7 @@ void loop() {
   // device survives a reboot without needing the password again. Never logs the creds themselves.
   if (fbCredsPersistPending) { fbCredsPersistPending = false; saveFbAuth(); logEvent("ESP1", "CFG", "FBASE|AUTH"); }
   // Manual reboot requested (Settings > Reboot or the SoftAP button). Always run on core 1 so logs flush
-  // cleanly (config persists in NVS). NOTE: setup() drives ESP2_PWR_PIN LOW, so an ESP1 reboot also cuts
+  // cleanly (config persists in NVS). NOTE: setup() drives BANK_PWR_PIN LOW, so an ESP1 reboot also cuts
   // ESP2's power, which is why a manual reboot is refused while a run, test or held fault is live
   // (decision D12). Stop or cancel it first. Checked again here: the portal asks from the other core.
   if (rebootPending) {
@@ -3640,7 +3642,7 @@ void setActuationsEnabled(bool on, const char *why) {
       pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false; pendingExercise.acked = false;
       firebaseRemoteExerciseDone("failed", "actuations disabled");
       if (sysState == ACTIVE_STATE) setState(IDLE_STATE);
-      esp2SetPower(false);
+      bankSetPower(false);
     }
   }
   // Note: sysState is deliberately NOT touched here. The lockout is reported via stateLabel(), so
@@ -3988,8 +3990,8 @@ void saveThresholds() {
 }
 
 // AC supply window (PZEM on ESP2). ESP2 keeps its own copy in NVS, but only what reaches it: so it is
-// re-sent at startup sync, on every READY (each power-up), and on every change. Only while ESP2 is
-// powered -- a powered-off ESP2 gets it from the READY of its next power-up.
+// re-sent at startup sync, on every READY (each ESP2 boot), and on every change. ESP2 is always powered
+// (3 Dec 2026), so it is sent whenever ESP2 is talking; a silent ESP2 gets it from its next READY.
 void saveAcVolt() {
   prefs.putInt("acvlo", acVMin);
   prefs.putInt("acvhi", acVMax);
@@ -3997,7 +3999,7 @@ void saveAcVolt() {
 // Also carries the AC current limits (SET_CAL,PZEM_I), so every place that refreshes ESP2's voltage window
 // (startup sync, each READY, a change) refreshes both.
 void pushAcVoltToEsp2() {
-  if (!esp2Powered) return;
+  if (!esp2Available) return;
   sendEsp2("SET_CAL,PZEM_V," + String(acVMin) + "," + String(acVMax));
   sendEsp2("SET_CAL,PZEM_I," + String(acAMin10) + "," + String(acAMax10));
 }
@@ -4675,7 +4677,7 @@ void servoRelayTick() {
     // raiseFault() is suppressed entirely in TEST_MODE (a Testing Fill combo), so stop ESP2 directly too;
     // outside Testing the E-stop below sends its own STOP_ALL as well -- a duplicate is harmless.
     sendEsp2("STOP_ALL");
-    raiseFault('C', "MIX_OVERFLOW", loc.c_str());   // Critical -> E-stop: STOP_ALL + ESP2 power cut
+    raiseFault('C', "MIX_OVERFLOW", loc.c_str());   // Critical -> E-stop: STOP_ALL + actuator bank cut
   }
   if (nanoResetDeferred && !levelRelayActive() && !servoReqActive) {
     nanoResetDeferred = false;
@@ -4761,7 +4763,7 @@ void pollESP2() {
       // Tell the dashboard too, or a web-initiated FORCE_RUN sits on "accepted" for good.
       if (forceCmdId[0]) firebaseQueueStatus(forceCmdId, "failed", "ESP2 never acknowledged the work order");
       forceCmdId[0] = '\0'; forceMask = 0;   // a later stray DONE must not be attributed to this run
-      esp2SoftResetTried = false; esp2EnResetTried = false;   // fresh ladder: RESET_SELF -> EN reset -> power-cycle
+      esp2SoftResetTried = false; esp2EnResetTried = false;   // fresh ladder: RESET_SELF -> EN reset -> EN-reset retries
       setState(RECOVERY_STATE);              // RECOVERY_STATE tick owns the escalation now
     }
   }
@@ -4881,11 +4883,12 @@ void handleEsp2Response(const String &payload) {
     return;
   }
   if (resp == "READY") {
-    // ESP2 finished booting. Since 2 Dec 2026 ESP2 is always powered, so a READY now means a RESET_SELF, an
-    // EN pulse, a power-cycle, ESP2's own idle self-heal or a glitch -- not a routine idle power-up.
-    // Fire whatever was waiting on it.
+    // ESP2 finished booting. ESP2 is on permanent power (3 Dec 2026), so a READY means a RESET_SELF, an EN
+    // reset, ESP2's own idle self-heal, a crash/WDT or a glitch. A fresh ESP2 believes the bank is off: if it
+    // is powered, ask again (BANK,ON); relay-moving work waits for that BANK,UP, not for this READY.
     logEvent("ESP2", "RESP", payload);
     levelWatchStop("ESP2_READY");                                // a fresh ESP2 has every output off
+    bankUp = false; bankFailed = false;                          // a fresh ESP2 believes the bank is off
     esp2CommRecovered();                                         // any READY = link alive -> clear COMM_LOST latch
     // First thing after a boot, ahead of any work order or exercise it is about to get (the UART keeps
     // order): the AC supply window, in case a change was made while ESP2 was off.
@@ -4913,7 +4916,7 @@ void handleEsp2Response(const String &payload) {
       esp2TestArmed = false; testArmTries = 0; lastTestArmMs = 0; esp2WarmupMs = millis();
       logEvent("ESP1", "RESP", "TEST|ESP2_RESTARTED|REARM");
     }
-    // Soft-reset recovery: ESP2 came back after a RESET_SELF -> recovered WITHOUT a power-cycle.
+    // Soft-reset recovery: ESP2 came back after a RESET_SELF -> recovered WITHOUT a hardware (EN) reset.
     // (Gated on READY, not esp2Available: ESP2 ACKs RESET_SELF before it reboots, sec.9.7.2.)
     if (esp2SoftResetTried && sysState == RECOVERY_STATE) {
       logEvent("ESP2", "RESP", "SOFT_RECOVERED");
@@ -4925,11 +4928,23 @@ void handleEsp2Response(const String &payload) {
       return;
     }
     if (lostJob) { setState(STARTUP_SYNC); return; }            // re-validate + re-push cal; due work re-runs
-    // Testing arming is handled by the primed retry in testHoldTick (the single READY here
-    // can be lost on a cold relay boot), so we do NOT send TEST,ENTER from this one message.
-    dispatchPendingWorkOrder();                                 // FORCE run parked in WO_PENDING
-    if (pendingRun.active && !wo.active) dispatchPendingRun();  // scheduled-run warm-up complete
-    if (pendingExercise.active && !pendingExercise.sent) dispatchPendingExercise();  // exercise warm-up done
+    // Testing arming and every warm-up dispatch wait for BANK,UP (handled just below), which a powered
+    // bank answers again now that ESP2 has been told.
+    bankUp = false; bankFailed = false;
+    if (bankPowered) bankAskUp();
+    return;
+  }
+  if (resp == "BANK") {                                   // BANK,UP / BANK,FAIL (3 Dec 2026, POWER MODEL)
+    logEvent("ESP2", "RESP", payload);
+    if (!bankPowered) return;                             // a late answer for a bank we have since cut
+    if (arg == "UP") {
+      bankUp = true; bankFailed = false;
+      dispatchPendingWorkOrder();                                 // FORCE run parked in WO_PENDING
+      if (pendingRun.active && !wo.active) dispatchPendingRun();  // scheduled-run warm-up complete
+      if (pendingExercise.active && !pendingExercise.sent) dispatchPendingExercise();  // exercise warm-up done
+    } else if (arg == "FAIL") {
+      bankUp = false; bankFailed = true;                  // ESP2's PCF_FAIL follows; the warm-up timeout ends the job
+    }
     return;
   }
   if (resp == "TEST") {                                   // TEST,FLOW,<bit>,<pulses> after a pulse release
@@ -4979,6 +4994,14 @@ void handleEsp2Response(const String &payload) {
       return;
     }
     logEvent("ESP2", "RESP", payload);
+    // INFO,DOSE_SKIPPED|by=RES_EMPTY|tank=<L> (3 Dec 2026): this fertigation's fill ran dry, so ESP2 delivers the water
+    // that came in without nutrients (no dose, mix, EC/pH or flush). From here the run is an irrigation: DONE must not
+    // stamp the column fed today (fertStamp) or count a feeding, so a later run can still feed it.
+    if (arg.startsWith("DOSE_SKIPPED")) {
+      if (wo.active) wo.fertigate = false;
+      run.fert = false;
+      return;
+    }
     // INFO,PUMP_RATE,<pump>|seen=<rate>|... (2026-11-17): the rate a stage's levels / dose meter really saw. Kept for
     // the LCD's Calibration > Rate screen, beside the value typed in.
     // INFO,INV_ON,<pump> (2026-11-17): ESP2 switched the inverter relay ON. A timed run's seconds count from here, the
@@ -5024,7 +5047,7 @@ void handleEsp2Response(const String &payload) {
       return;
     }
     // Secondary-battery switch notices: track which battery the boards are on. MAIN also releases a
-    // power-off that was being held for exactly this return (see esp2SetPower).
+    // power-off that was being held for exactly this return (see bankSetPower).
     if (arg.startsWith("BATT,SWITCHING,")) {
       // ESP2 is about to move P0. Get ready for the rails to drop: log on the card, switch journaled,
       // quiet window, then let it go.
@@ -5063,7 +5086,7 @@ void handleEsp2Response(const String &payload) {
       if (bswPendingDir) { bswPendingDir = 0; bswSavePending(0); }
       bswVerifyStartMs = 0; bswVerdict = nullptr;              // that switch's verification is over
       battQuietUntilMs = 0;
-      if (!esp2OnSecondary && esp2OffPending && esp2BattWaitUntil) esp2OffAt = millis();
+      if (!esp2OnSecondary && bankOffPending && bankBattWaitUntil) bankOffAt = millis();
     }
     return;
   }
@@ -5167,11 +5190,11 @@ void handleEsp2Response(const String &payload) {
       pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false;
       firebaseRemoteExerciseDone("completed", "pump test finished");   // no-op if locally initiated
       if (sysState == ACTIVE_STATE) setState(IDLE_STATE);
-      esp2SetPower(false);
+      bankSetPower(false);
     } else if (wo.active && arg.startsWith("SEQ_")) {
       // SEQ_ only: ESP2 also sends DONE,STOP_ALL / DONE,TEST / DONE,PRIME / DONE,TEST_CAP, and any of those
       // landing during a run used to be taken for its completion -- run closed, column marked serviced,
-      // ESP2 powered off mid-sequence.
+      // the actuator bank cut mid-sequence.
       int c = wo.colIdx;
       if (c >= 0 && c < NUM_COLUMNS) {
         // The window this run counts for (several a day since 2026-11-05). A run outside every window -- a
@@ -5260,7 +5283,7 @@ void handleEsp2Response(const String &payload) {
       wo.active = false; wo.stage = WO_IDLE; wo.colIdx = -1;
       tankDosedMask = 0;               // ESP2 cleared its dose journal when it finished this run
       if (sysState == ACTIVE_STATE) setState(IDLE_STATE);
-      esp2SetPower(false);             // run complete -> ESP2 off (idle power-saving, sec.18.8)
+      bankSetPower(false);             // run complete -> actuator bank off (off at idle)
       lastHoldCode = ""; sameHoldN = 0; steerRelease = false;   // run completed -> clear the re-hold guard
       runUiFinish(true);               // -> post-run receipt (+ error table if the run logged problems)
     }
@@ -5363,7 +5386,7 @@ void handleEsp2Response(const String &payload) {
         pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false; pendingExercise.acked = false;
         firebaseRemoteExerciseDone("failed", "power fault during the test");
         if (sysState == ACTIVE_STATE) setState(IDLE_STATE);
-        esp2SetPower(false);
+        bankSetPower(false);
       }
     }
   } else if (resp == "EC_FAIL") {
@@ -5403,7 +5426,7 @@ void handleEsp2Response(const String &payload) {
       String loc = (c >= 0 && c < NUM_COLUMNS) ? String("COL_") + COL_TAG[c] + "|ESP2 has it disabled" : String("COL_?");
       raiseFault('M', "COL_MISMATCH", loc.c_str());
       if (sysState == ACTIVE_STATE) setState(IDLE_STATE);
-      esp2SetPower(false);
+      bankSetPower(false);
       return;
     }
     // A recovery RESUME was refused. The usual cause is that ESP2 restarted during the hold and
@@ -5411,7 +5434,7 @@ void handleEsp2Response(const String &payload) {
     // and let the still-due column re-run normally -- ESP2 will fill only the remaining liters.
     if (esp2Held && arg.startsWith("NOT_HELD")) {
       esp2Held = false; wo.active = false; wo.stage = WO_IDLE;
-      esp2SetPower(false);                       // nothing left to hold (a no-op under ESP2_ALWAYS_ON)
+      bankSetPower(false);                       // nothing left to hold: the bank goes off with the hold
       lastHeldClearReason = "esp2_restarted";
       resumeAwaitingAck = false;
       // Same re-hold-guard reset cancelRun() and the normal DONE-success path already do -- this is
@@ -5540,7 +5563,7 @@ void sendWorkOrder(int c, bool fertigate) {
   if (!woFrameFits(cmd, "SCHED")) {
     wo.active = false; wo.stage = WO_IDLE; wo.colIdx = -1;
     runUiAbort("WO_OVERSIZE");                 // release the LCD takeover
-    esp2SetPower(false);
+    bankSetPower(false);
     setState(IDLE_STATE);
     return;
   }
@@ -5590,8 +5613,11 @@ void forceTick() {
   else if (esp2Held)                                            bad = "HELD";
   // (No TANK_CHECK here since 2026-11-17: a forced run is never refused for it -- see sendForceWorkOrder.)
   else if (secBattBlocksAc())                                   bad = secBlockTag();   // which reason (2026-11-17)
-  else if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel())) bad = "RES_LOW";
+  // (No RES_LOW here since 3 Dec 2026: a low reservoir reading starts the run as a probe -- see RESERVOIR PROBE in
+  // controlTick. ESP2 ends the fill as RES_EMPTY if the mixing tank does not rise.)
   if (bad) { forceAbort(bad); return; }
+  if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel()))
+    logEvent("ESP1", "ACT", "FORCE|RES_LOW_PROBE|res=" + String((int)sensor.resLevel) + "<" + String((int)resPauseLevel()));
 
   const ForceSeq &q = fcSeq[fcSlot];
   uint8_t mask = q.mask;                                  // resolved at arm time (LCD fcMode or web columns)
@@ -5699,18 +5725,15 @@ void sendForceWorkOrder(uint8_t mask, float liters, const float doseMl[3], const
   setState(ACTIVE_STATE);
   runUiBegin(primary, fert, liters, doseMl, mask);   // force targets, NOT the scheduled budget; every column it waters
   esp2WarmupMs = millis();
-  // Before 2 Dec 2026 the FORCE gate required an idle system, and idle meant ESP2 was POWERED OFF, so the
-  // else branch below was the normal case. Under ESP2_ALWAYS_ON it is the other way round: ESP2 is up and
-  // available, so a force run goes straight out and no longer waits for a boot. The else branch is kept for
-  // the cases that still exist -- a power-cycle or a reset rung in progress -- where parking in WO_PENDING and
-  // letting READY transmit is the same wait a scheduled run does via pendingRun; writing the frame then would
-  // push it into a UART nobody is listening on yet.
-  if (esp2Available && esp2Powered) {
+  // The FORCE gate requires an idle system, and idle means the actuator bank is OFF (3 Dec 2026), so the
+  // usual case is the else branch: power the bank, park the frame in WO_PENDING, and let BANK,UP transmit it
+  // (the ACTIVE_STATE net times it out). The direct send is for a bank that is already up and answering.
+  if (esp2Ready()) {
     wo.stage = WO_SENT; wo.sentMs = millis();
     esp2Serial.println(cmd);                         // already up -> send now
   } else {
     wo.stage = WO_PENDING;                           // READY (or the ACTIVE_STATE net) owns it now
-    esp2SetPower(true);
+    bankSetPower(true);
   }
 
   logEvent("ESP1", "CMD", "ESP2|" + name + "|FORCE");
@@ -5955,7 +5978,7 @@ void runUiAdvance() {
   }
 }
 
-// Re-initialize ESP1's own UART1 to ESP2 (sec.18.9). Power-cycling ESP2 can't clear a wedged RX peripheral
+// Re-initialize ESP1's own UART1 to ESP2 (sec.18.9). Resetting ESP2 can't clear a wedged RX peripheral
 // (framing-error lockup / stuck FIFO) on THIS side, so every recovery attempt tears the port down and back
 // up and drains any stale bytes -- the one link element that resetting ESP2 alone never touches.
 void esp2ReinitUart() {
@@ -6148,64 +6171,73 @@ void rtcDeadRebootTick() {
   bswForgetPending(); ESP.restart();
 }
 
-// Returns whether it actually cycled ESP2 (false = suppressed by cooldown). esp2Escalate() uses this so
-// a suppressed call can never be miscounted as one of the ESP2_MAX_FAST_CYCLES attempts, and can never
-// leave sysState stranded in RECOVERY_STATE re-triggering the escalate-timeout branch on every loop tick.
-// Rung 2 of the ESP2 ladder (2 Dec 2026): a real reset, without dropping the actuator bank's supply.
-// ESP2 reboots, re-initialises the PCF8575 and re-emits READY,ESP2 -- which is how success is detected,
-// exactly as for RESET_SELF. Open-drain, so releasing is high-impedance rather than a 3.3 V drive.
+// The wired reset (GPIO14 -> ESP2 EN). ESP2 reboots, re-emits READY,ESP2 -- which is how success is detected,
+// as for RESET_SELF. Works with either wiring, so the 2N2222 can be fitted without a firmware change:
+//   plain wire: the LOW phase pulls EN down (reset); the HIGH phase then just agrees with ESP2's pull-up.
+//   2N2222 (base 1k + 10k to GND, collector to EN): the LOW phase does nothing; the HIGH phase switches the
+//   transistor on and pulls EN down (reset).
+// Either way ESP2 gets exactly one ~5 ms reset, and the pin ends high-impedance again.
 static void esp2EnResetPulse() {
-  digitalWrite(ESP2_EN_PIN, LOW);
+  digitalWrite(ESP2_EN_PIN, LOW);           // open-drain: pulls a plain-wire EN low
   delay(ESP2_EN_PULSE_MS);
+  pinMode(ESP2_EN_PIN, OUTPUT);             // push-pull for the transistor phase
+  digitalWrite(ESP2_EN_PIN, HIGH);          // drives a 2N2222 base on
+  delay(ESP2_EN_PULSE_MS);
+  digitalWrite(ESP2_EN_PIN, LOW);
+  pinMode(ESP2_EN_PIN, OUTPUT_OPEN_DRAIN);  // back to released (high-impedance)
   digitalWrite(ESP2_EN_PIN, HIGH);
 }
 
-bool esp2PowerCycle() {
+// The hard rung once RESET_SELF and the in-ladder EN pulse have failed: cut the bank (a silent ESP2 is not
+// trusted with live relays), EN-reset ESP2, and let STARTUP_SYNC re-validate. Returns whether it acted
+// (false = suppressed by cooldown), so esp2Escalate() never miscounts a suppressed call. ESP2's supply is
+// never touched -- there is no power-cycle any more (3 Dec 2026).
+bool esp2HardReset() {
   if (millis() - lastRecoveryMs < RECOVERY_COOLDOWN_MS) return false;
   lastRecoveryMs = millis();
-  esp2ReinitUart();                      // reset ESP1's UART too -- cycling ESP2 alone can't clear an ESP1 RX wedge
-  esp2SoftResetTried = false; esp2EnResetTried = false;   // power-cycle ends the ladder; a future episode restarts it
-  esp2PowerCycles++;
-  logEvent("ESP1", "RESET", "ESP2|HW|POWERCYCLE");
-  digitalWrite(ESP2_PWR_PIN, LOW);
-  esp2Powered = false; esp2OffPending = false;   // hard cut ends any deferred graceful off
-  esp2OffMs = millis();                  // STARTUP_SYNC holds OFF for POWER_CYCLE_OFF_MS, then powers on
+  esp2ReinitUart();                      // reset ESP1's UART too -- resetting ESP2 alone can't clear an ESP1 RX wedge
+  esp2SoftResetTried = false; esp2EnResetTried = false;   // this ends the ladder; a future episode restarts it
+  esp2HwResetsToday++;
+  logEvent("ESP1", "RESET", "ESP2|HW|EN_RESET|RETRY");
+  bankSetPower(false, true);             // actuators hardware-dead while ESP2 is not answering
+  esp2EnResets++;
+  esp2EnResetPulse();
   esp2Available = false;
   // Abandon anything that was warming up against this ESP2 (recovery restarts it clean).
   pendingRun.active = false; pendingRun.colIdx = -1;
   pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false;
-  firebaseRemoteExerciseDone("failed", "aborted by ESP2 power cycle");
+  firebaseRemoteExerciseDone("failed", "aborted by ESP2 reset");
   setState(STARTUP_SYNC);
   return true;
 }
 
-// Capped escalation to the power-cycle (sec.18.9). Fast power-cycling ESP2 can't recover a broken link or
-// a wedged ESP1 UART, so after ESP2_MAX_FAST_CYCLES we STOP hammering the relay: latch ESP2_COMM_LOST, alert
-// once, and hand off to the 20-min slow-retry (esp2CommRetryTick). Final rung: one ESP1 self-reset/day.
+// Capped escalation (sec.18.9). Fast EN resets can't recover a broken link or a wedged ESP1 UART, so after
+// ESP2_MAX_HW_RESETS we STOP: latch ESP2_COMM_LOST, alert once, and hand off to the 20-min slow-retry
+// (esp2CommRetryTick). Final rung: one ESP1 self-reset/day.
 void esp2Escalate() {
-  if (esp2FastCycles >= ESP2_MAX_FAST_CYCLES) {
+  if (esp2HwResetsEpisode >= ESP2_MAX_HW_RESETS) {
     if (!esp2CommLost) {
       esp2CommLost = true; esp2SlowRetryMs = millis();
       raiseFault('M', "ESP2_COMM_LOST", "LINK");       // one-shot SMS + log (check wiring/ground/baud)
-      logEvent("ESP1", "FAULT", "ESP2_COMM_LOST -> slow-retry 20min (relay hammering stopped)");
+      logEvent("ESP1", "FAULT", "ESP2_COMM_LOST -> slow-retry 20min (fast EN resets stopped)");
     }
     setState(IDLE_STATE);                              // leave the fast recovery loop
     esp1SelfResetOncePerDay("ESP2_COMM_LOST");         // final escalation (no-op if already reset today)
     return;
   }
-  if (!esp2PowerCycle()) {
+  if (!esp2HardReset()) {
     // Suppressed by cooldown: don't count it, and re-arm the soft-reset-timeout clock so RECOVERY_STATE's
     // timeout branch (and its logEvent) waits another ESP2_SOFT_RESET_TIMEOUT_MS instead of re-firing on
     // every loop tick until the cooldown clears on its own.
     esp2RecoverMs = millis();
     return;
   }
-  esp2FastCycles++;
+  esp2HwResetsEpisode++;
 }
 
 // ESP2 comm confirmed again (READY / STARTUP_SYNC validate): drop the episode counter and clear the latch.
 void esp2CommRecovered() {
-  esp2FastCycles = 0;
+  esp2HwResetsEpisode = 0;
   if (esp2CommLost) {
     esp2CommLost = false;
     logEvent("ESP1", "RESET", "ESP2|COMM_RECOVERED");
@@ -6214,9 +6246,9 @@ void esp2CommRecovered() {
   }
 }
 
-// Slow-retry while comm is latched-lost: one gentle re-init + power-cycle every ESP2_SLOW_RETRY_MS. Success
+// Slow-retry while comm is latched-lost: one gentle re-init + EN reset every ESP2_SLOW_RETRY_MS. Success
 // is validated by STARTUP_SYNC (which calls esp2CommRecovered); failure just waits another 20 min -- the
-// fast loop stays disabled (RECOVERY_STATE bails while esp2CommLost), so no relay/log hammering.
+// fast loop stays disabled (RECOVERY_STATE bails while esp2CommLost), so no reset/log hammering.
 void esp2CommRetryTick() {
   if (!esp2CommLost) return;
   if (millis() - esp2SlowRetryMs < ESP2_SLOW_RETRY_MS) return;
@@ -6224,105 +6256,109 @@ void esp2CommRetryTick() {
   logEvent("ESP1", "RESET", "ESP2|SLOW_RETRY");
   esp2ReinitUart();
   lastRecoveryMs = 0;                                  // bypass the 30 s cooldown for this one paced attempt
-  esp2PowerCycle();                                    // -> STARTUP_SYNC; validate clears the latch
+  esp2HardReset();                                    // -> STARTUP_SYNC; validate clears the latch
 }
 
-// Relay power control for ESP2. Under ESP2_ALWAYS_ON only a `force` call reaches the cut below, so the
-// minimum-on and battery-return waits now apply to the power-cycle rung rather than to routine idle offs.
-// (Historic, sec.18.8 OFF-during-idle model.) MINIMUM ON-TIME: a graceful off
-// (force=false) while ESP2 has been on < ESP2_MIN_ON_MS is DEFERRED (esp2PowerTick services it) so a
-// too-brief power-up can't cut ESP2 before it boots/ACKs/heartbeats. force=true cuts immediately (safety).
-// When cutting power, also drop esp2Available + any deferred arm so stale flags can't fire against a dead ESP2.
-void esp2SetPower(bool on, bool force) {
+// BANK,ON to ESP2 (repeated by bankTick until BANK,UP: a frame can be lost on the wire).
+void bankAskUp() {
+  bankAskMs = nzMs(millis());
+  sendEsp2("BANK,ON");
+}
+
+// GPIO4: the actuator bank's supply (PCF8575 + relay board; POWER MODEL above). ON for a use, OFF when the
+// use ends -- the bank is never left on at idle. MINIMUM ON-TIME: a graceful off (force=false) within
+// BANK_MIN_ON_MS of power-on is DEFERRED (bankTick services it) so one use straight after another does not
+// chatter the relay. force=true cuts immediately (E-stop, a silent ESP2). ESP2 itself stays powered and is
+// told with BANK,ON / BANK,OFF.
+void bankSetPower(bool on, bool force) {
   if (on) {
-    esp2OffPending = false;                      // a new power-up cancels a pending graceful off
-    esp2BattWaitUntil = 0;
-    if (esp2Powered) return;
-    digitalWrite(ESP2_PWR_PIN, HIGH);
-    esp2Powered = true; esp2OnMs = millis();
+    bankOffPending = false;                      // a new use cancels a pending graceful off
+    bankBattWaitUntil = 0;
+    if (bankPowered) return;
+    digitalWrite(BANK_PWR_PIN, HIGH);
+    bankPowered = true; bankUp = false; bankFailed = false; bankOnMs = millis();
+    logEvent("ESP1", "BANK", "ON");
+    bankAskUp();                                 // ESP2 sets the fresh chip all-OFF, then BANK,UP
     return;
   }
-  if (!esp2Powered) { esp2OffPending = false; return; }
-#if ESP2_ALWAYS_ON
-  // ALWAYS ON (2 Dec 2026): an ordinary power-saving off is a no-op, so every "work finished, turn ESP2 off"
-  // call site keeps its shape and simply stops cutting. `force` is untouched: the E-stop and the frozen-ESP2
-  // backstop still drop GPIO4, and with it the PCF8575 and P17. See the ESP2 ALWAYS ON note above.
-  if (!force) { esp2OffPending = false; return; }
-#endif
-  // ESP2 is holding the boards on the backup battery. Turning it off now is what would put them on the
-  // flat main battery; backupTick decides when that is allowed. force (E-stop) still cuts.
-  if (!force && backupHoldsEsp2()) { esp2OffPending = false; return; }
+  if (!bankPowered) { bankOffPending = false; return; }
+  // ESP2 is holding the boards on the backup battery through P0, which lives on the PCF8575. Cutting the bank
+  // now is what would put them on the flat main battery; backupTick decides when that is allowed. force
+  // (E-stop) still cuts.
+  if (!force && backupHoldsBank()) { bankOffPending = false; return; }
 #if SECONDARY_BATT_ENABLED
   // ESP2 has the boards on the secondary and returns them to main ~1 s after the inverter stops.
-  // Cutting its power now would drop the DPDT at once instead, so hold a graceful off until it
+  // Cutting the bank now would drop the DPDT at once instead, so hold a graceful off until it
   // reports INFO,BATT,MAIN, bounded by ESP2_BATT_RETURN_WAIT_MS. force (E-stop) never waits.
   if (!force && esp2OnSecondary) {
-    if (!esp2BattWaitUntil) esp2BattWaitUntil = millis() + ESP2_BATT_RETURN_WAIT_MS;
-    if ((long)(millis() - esp2BattWaitUntil) < 0) { esp2OffPending = true; esp2OffAt = esp2BattWaitUntil; return; }
+    if (!bankBattWaitUntil) bankBattWaitUntil = millis() + ESP2_BATT_RETURN_WAIT_MS;
+    if ((long)(millis() - bankBattWaitUntil) < 0) { bankOffPending = true; bankOffAt = bankBattWaitUntil; return; }
   }
 #endif
-  if (!force && millis() - esp2OnMs < ESP2_MIN_ON_MS) {    // hold the minimum on-time before turning off
-    esp2OffPending = true; esp2OffAt = esp2OnMs + ESP2_MIN_ON_MS;
+  if (!force && millis() - bankOnMs < BANK_MIN_ON_MS) {    // hold the minimum on-time before turning off
+    bankOffPending = true; bankOffAt = bankOnMs + BANK_MIN_ON_MS;
     return;
   }
-  digitalWrite(ESP2_PWR_PIN, LOW);
-  esp2Powered = false; esp2OffPending = false;
-  levelWatchStop("ESP2_OFF");                      // no inverter, no pump: the Nano goes back to normal
-  esp2OnSecondary = false; esp2BattWaitUntil = 0;   // PCF unpowered -> P0 drops -> boards on main
+  digitalWrite(BANK_PWR_PIN, LOW);
+  bankPowered = false; bankUp = false; bankFailed = false; bankOffPending = false;
+  sendEsp2("BANK,OFF");                            // ESP2 stays up: it forgets the chip's state and stops any job
+  logEvent("ESP1", "BANK", force ? "OFF|FORCE" : "OFF");
+  levelWatchStop("BANK_OFF");                      // no inverter, no pump: the Nano goes back to normal
+  esp2OnSecondary = false; bankBattWaitUntil = 0;   // PCF unpowered -> P0 drops -> boards on main
   bswForgetPending();                              // our own cut, not a switch failure
-  esp2Available = false; testArmPending = false; esp2TestArmed = false; testArmTries = 0;
+  testArmPending = false; esp2TestArmed = false; testArmTries = 0;
 }
 
-// Serviced each loop: (1) complete a deferred graceful off once min-on elapses; (2) periodic idle
-// heartbeat poll -- when idle and ESP2 hasn't been heard for the day/night interval, power it up briefly
-// to confirm it's alive, then off; a no-reply poll runs the recovery ladder (sec.18.8).
+// Serviced each loop: (1) complete a deferred graceful bank off once min-on elapses; (2) repeat BANK,ON
+// until BANK,UP; (3) the idle link poll -- when idle and ESP2 has not been heard for the day/night interval,
+// ask it for STATUS; no reply runs the recovery ladder (sec.18.8). Nothing here switches ESP2's power.
 static bool isNight() {
   if (!rtcOk) return false;
   uint16_t mod = minuteOfDay();
   return (mod >= NIGHT_START_MIN) || (mod < NIGHT_END_MIN);
 }
-void esp2PowerTick() {
-  // Signed difference, not `millis() >= esp2OffAt`. esp2OffAt is esp2OnMs + ESP2_MIN_ON_MS, so if
+void bankTick() {
+  // Signed difference, not `millis() >= bankOffAt`. bankOffAt is bankOnMs + BANK_MIN_ON_MS, so if
   // ESP2 is powered on within 10 s of the millis() wrap that sum wraps to a small number and the
   // plain comparison is immediately true -- cutting ESP2's power during the very minimum-on hold
   // that exists to stop it being cut before it can boot. Once per 49.7 days, and this rig is meant
   // to run unattended for months.
-  if (esp2OffPending && esp2Powered && (long)(millis() - esp2OffAt) >= 0) {
-    // Something may have started using ESP2 during this deferred-off window -- controlTick(),
+  if (bankOffPending && bankPowered && (long)(millis() - bankOffAt) >= 0) {
+    // Something may have started using the bank during this deferred-off window -- controlTick(),
     // sendForceWorkOrder(), and exerciseTick() all have an "already up, dispatch now" fast path that
-    // sends straight over the wire without going through esp2SetPower(true) (the only place that
-    // normally clears esp2OffPending). If that happened, cutting power now would be a raw,
-    // ungraceful GPIO4 cut mid-actuation that bypasses the fault-hold protocol entirely -- no P17
-    // drop through ESP2's own holdFault(), no mixTankL persistence -- reached with no fault involved
-    // at all. Cancel the stale deferred cut instead; every real completion path (DONE/exercise-done)
-    // already calls esp2SetPower(false) directly once the work genuinely finishes.
-    if (wo.active || pendingRun.active || pendingExercise.active || esp2Held) esp2OffPending = false;
-    else esp2SetPower(false);
+    // sends straight over the wire without going through bankSetPower(true) (the only place that
+    // normally clears bankOffPending). If that happened, cutting the bank now would be a raw,
+    // ungraceful GPIO4 cut mid-actuation that bypasses the fault-hold protocol entirely. Cancel the
+    // stale deferred cut instead; every real completion path (DONE/exercise-done) already calls
+    // bankSetPower(false) directly once the work genuinely finishes.
+    if (wo.active || pendingRun.active || pendingExercise.active || esp2Held) bankOffPending = false;
+    else bankSetPower(false);
   }
-  // uiMode + diagRemoteUntilMs: Calibration, Sensor Diag and a remote sweep all use ESP2 at IDLE_STATE. A
-  // poll finishing underneath one would power ESP2 off in the middle of it.
+  if (bankPowered && !bankUp && !bankFailed && esp2Available && millis() - bankAskMs >= BANK_ASK_MS) bankAskUp();
+  // uiMode + diagRemoteUntilMs: Calibration, Sensor Diag and a remote sweep all talk to ESP2 at IDLE_STATE;
+  // a link poll (and a ladder it might start) waits until they are done.
   if (sysState != IDLE_STATE || pendingRun.active || pendingExercise.active || esp2Held || esp2CommLost ||
-      uiMode != UI_DATA || diagRemoteUntilMs || backupHoldsEsp2()) { esp2PollActive = false; return; }
+      uiMode != UI_DATA || diagRemoteUntilMs) { esp2PollActive = false; return; }
   unsigned long interval = isNight() ? ESP2_IDLE_POLL_NIGHT_MS : ESP2_IDLE_POLL_DAY_MS;
   if (!esp2PollActive) {
     if (millis() - lastEsp2Ms < interval) return;          // heard from ESP2 recently -> no poll needed
-    esp2PollActive = true; esp2PollStartMs = millis();
-    esp2SetPower(true);                                    // power on (or reuse if in a deferred-off window)
+    esp2PollActive = true; esp2PollStartMs = millis(); esp2PollSeenMs = lastEsp2Ms;
+    esp2Serial.print(FRAME_START); esp2Serial.print(",STATUS_REQ,"); esp2Serial.println(FRAME_END);
     logEvent("ESP1", "ESP2", "IDLE_POLL|START");
-  } else if (esp2Available) {                              // ESP2 spoke -> alive
+  } else if (lastEsp2Ms != esp2PollSeenMs) {               // ESP2 spoke -> alive
     logEvent("ESP1", "ESP2", "IDLE_POLL|ALIVE");
-    esp2PollActive = false; esp2SetPower(false);           // graceful -> off after the 10 s min-on
+    esp2PollActive = false;
   } else if (millis() - esp2PollStartMs > ESP2_POLL_TIMEOUT_MS) {
     logEvent("ESP1", "ESP2", "IDLE_POLL|NO_REPLY");
     esp2PollActive = false; esp2SoftResetTried = false; esp2EnResetTried = false; setState(RECOVERY_STATE);   // ladder
   }
 }
 
-// Warm-up complete (ESP2 READY): transmit a work order that was built while ESP2 was still off.
-// Only FORCE runs park in WO_PENDING -- scheduled runs wait in pendingRun and are built after READY.
+// Warm-up complete (BANK,UP): transmit a work order that was built while the bank was still off.
+// Only FORCE runs park in WO_PENDING -- scheduled runs wait in pendingRun and are built after BANK,UP.
 // Deliberately does NOT wait on the pre-run receipt the way dispatchPendingRun() does: a force run
 // is operator-initiated from the dashboard, so there may be nobody at the LCD to acknowledge it,
-// and the 20 s receipt timeout would outlast ESP2's 8 s warm-up budget and abort the run.
+// and the 20 s receipt timeout would outlast the 8 s bank warm-up budget and abort the run.
 void dispatchPendingWorkOrder() {
   if (!wo.active || wo.stage != WO_PENDING) return;
   wo.stage = WO_SENT; wo.sentMs = millis();
@@ -6330,7 +6366,7 @@ void dispatchPendingWorkOrder() {
   logEvent("ESP1", "CMD", "ESP2|FORCE_DISPATCH");   // frame already logged at build time
 }
 
-// Warm-up complete (ESP2 READY): send the queued scheduled run, then clear the pending slot.
+// Warm-up complete (BANK,UP): send the queued scheduled run, then clear the pending slot.
 void dispatchPendingRun() {
   if (!pendingRun.active) return;
   if (runPhase == RUN_PRE) return;      // hold until the pre-run receipt is acknowledged / times out
@@ -6355,7 +6391,7 @@ void dispatchPendingExercise() {
 }
 
 // Preventive pump exercise (sec.14.9.1): when fully idle, if a pump has not run for
-// PUMP_EXERCISE_INTERVAL_MS, power ESP2 up and have it run that pump briefly. Lowest
+// PUMP_EXERCISE_INTERVAL_MS, power the bank and have ESP2 run that pump briefly. Lowest
 // priority -- controlTick runs first, so a due column always wins.
 void exerciseTick() {
   if (webManualHeld()) return;            // web operator holds the rig; nothing auto-starts
@@ -6374,8 +6410,8 @@ void exerciseTick() {
       pendingExercise.active = true; pendingExercise.idx = k; pendingExercise.sent = false; pendingExercise.acked = false;
       esp2WarmupMs = millis();
       setState(ACTIVE_STATE);
-      if (esp2Available && esp2Powered) dispatchPendingExercise();   // already up
-      else                              esp2SetPower(true);          // warm up; READY dispatches
+      if (esp2Ready()) dispatchPendingExercise();   // bank already up
+      else             bankSetPower(true);          // warm up; BANK,UP dispatches
       return;
     }
   }
@@ -7516,7 +7552,7 @@ static void summaryParseLine(const String &ln) {
   } else if (type == "RESET") {
     sumRst++;
     // Was keyed on f[0] alone (just the device, e.g. "ESP2") -- every distinct reset REASON for the
-    // same device (UART_REINIT, SLOW_RETRY, HW|POWERCYCLE, SOFT|RESET_SELF, ...) collapsed into one
+    // same device (UART_REINIT, SLOW_RETRY, HW|EN_RESET, SOFT|RESET_SELF, ...) collapsed into one
     // dedup bucket, so FULL SUMMARY's ERR list showed only the day's FIRST ESP2 reset, silently
     // swallowing every later, possibly-unrelated one. f[1] (the reason) is now part of the key too.
     String f[4]; int nf = splitPipe(detail, f, 4);
@@ -7777,12 +7813,13 @@ void stateMachineTick() {
   static unsigned long syncStart = 0;
   switch (sysState) {
     case STARTUP_SYNC: {
-      // If we got here via a power-cycle, hold the relay OFF long enough for a real cycle.
-      if (esp2OffMs != 0 && millis() - esp2OffMs < POWER_CYCLE_OFF_MS) break;
+      // Validate the link: ESP2 is always powered, so this is a STATUS_REQ (or the READY of a reset) plus a
+      // fresh Nano sample. The bank is not powered for it; any bank still on from a lost job is cut here.
       if (syncStart == 0) {
         syncStart = millis();
-        esp2SetPower(true);                          // power ESP2 to validate READY (sec.10.7.2)
-        esp2OffMs = 0;
+        // ESP2 outlives an ESP1 reboot now: tell it the bank is off (setup() cut GPIO4), so a job it was
+        // running stops cleanly instead of driving a chip that has lost its supply. Idempotent on ESP2.
+        if (!bankPowered) sendEsp2("BANK,OFF");
         esp2Serial.print(FRAME_START); esp2Serial.print(",STATUS_REQ,"); esp2Serial.println(FRAME_END);
       }
       bool nanoFresh = (millis() - sensor.lastNanoMs < HEARTBEAT_TIMEOUT_MS);
@@ -7790,54 +7827,54 @@ void stateMachineTick() {
         syncStart = 0;
         esp2CommRecovered();                         // comm validated -> clear cap counter + any COMM_LOST latch
         pushAllCalToEsp2();                          // baseline calibration after any reset (§A.5.1 #2)
-        esp2SetPower(false);                         // validated -> ESP2 OFF for idle (sec.18.8)
+        bankSetPower(false);                         // validated -> bank OFF for idle
         setState(IDLE_STATE);
       } else if (millis() - syncStart > STARTUP_SYNC_TIMEOUT_MS) {
         syncStart = 0;
         if (!esp2Available) raiseFault('M', "ESP2_NO_READY", "STARTUP");  // raiseFault already logs
-        esp2SetPower(false);                         // give up powering; a run will re-power on demand
+        bankSetPower(false);                         // bank OFF; the idle link poll / ladder takes it from here
         setState(IDLE_STATE);
       }
       break;
     }
     case ACTIVE_STATE: {
-      // OFF-during-idle: a scheduled run parks here while ESP2 boots; its READY dispatches
+      // Bank OFF during idle: a scheduled run parks here while the bank powers up; BANK,UP dispatches
       // the work order (handleEsp2Response). This is the warm-up timeout safety net.
       // A FORCE run holds its frame in WO_PENDING instead of a pendingRun slot, so it needs the
-      // same net: without one it would sit in ACTIVE_STATE forever with ESP2 dark, and the
+      // same net: without one it would sit in ACTIVE_STATE forever with the bank never up, and the
       // dashboard command would stay "accepted" and never resolve.
       if (wo.active && wo.stage == WO_PENDING) {
-        if (esp2Available) dispatchPendingWorkOrder();
-        else if (millis() - esp2WarmupMs > ESP2_WARMUP_TIMEOUT_MS) {
-          raiseFault('M', "ESP2_NO_READY", "FORCE");    // executor never came up for the forced run
-          if (forceCmdId[0]) firebaseQueueStatus(forceCmdId, "failed", "ESP2 never powered up");
+        if (esp2Ready()) dispatchPendingWorkOrder();
+        else if (millis() - esp2WarmupMs > BANK_WARMUP_TIMEOUT_MS) {
+          raiseFault('M', "ESP2_NO_READY", esp2Available ? "FORCE|BANK" : "FORCE");   // never ready for the forced run
+          if (forceCmdId[0]) firebaseQueueStatus(forceCmdId, "failed", esp2Available ? "the relay board never powered up" : "ESP2 is not answering");
           forceAbort("ESP2_NO_READY");                  // release an A-then-B sequence (see pollESP2)
           forceCmdId[0] = '\0'; forceMask = 0;
           wo.active = false; wo.stage = WO_IDLE; wo.colIdx = -1;
           runUiAbort("ESP2_NO_READY");                  // release the LCD takeover (runLocked)
-          esp2SetPower(false);
+          bankSetPower(false);
           setState(IDLE_STATE);
         }
       }
       else if (pendingRun.active && !wo.active) {
-        if (esp2Available) dispatchPendingRun();
-        else if (millis() - esp2WarmupMs > ESP2_WARMUP_TIMEOUT_MS) {
-          raiseFault('M', "ESP2_NO_READY", "RUN");   // executor never came up for the run
+        if (esp2Ready()) dispatchPendingRun();
+        else if (millis() - esp2WarmupMs > BANK_WARMUP_TIMEOUT_MS) {
+          raiseFault('M', "ESP2_NO_READY", esp2Available ? "RUN|BANK" : "RUN");   // never ready for the run
           pendingRun.active = false; pendingRun.colIdx = -1;
-          esp2SetPower(false);
+          bankSetPower(false);
           setState(IDLE_STATE);
         }
       }
       // Same pattern for a preventive exercise: warm up -> EXERCISE -> wait for DONE.
       else if (pendingExercise.active) {
         if (!pendingExercise.sent) {
-          if (esp2Available) dispatchPendingExercise();
-          else if (millis() - esp2WarmupMs > ESP2_WARMUP_TIMEOUT_MS) {  // never booted: skip, defer 2 days
+          if (esp2Ready()) dispatchPendingExercise();
+          else if (millis() - esp2WarmupMs > BANK_WARMUP_TIMEOUT_MS) {  // never ready: skip, defer 2 days
             int k = pendingExercise.idx; if (k >= 0 && k < 3) lastPumpUseMs[k] = millis();
-            logEvent("ESP1", "ACT", String("EXERCISE|NOBOOT|") + (k >= 0 && k < 3 ? EX_NAME[k] : "?"));  // ESP2 never powered up
+            logEvent("ESP1", "ACT", String("EXERCISE|NOBOOT|") + (k >= 0 && k < 3 ? EX_NAME[k] : "?"));  // bank/ESP2 never ready
             pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.acked = false;
-            firebaseRemoteExerciseDone("failed", "ESP2 never powered up");   // releases the remote slot
-            esp2SetPower(false); setState(IDLE_STATE);
+            firebaseRemoteExerciseDone("failed", esp2Available ? "the relay board never powered up" : "ESP2 is not answering");   // releases the remote slot
+            bankSetPower(false); setState(IDLE_STATE);
           }
         } else if (millis() - esp2WarmupMs > PUMP_EXERCISE_TIMEOUT_MS) {  // no DONE,EXERCISE in time
           int k = pendingExercise.idx; if (k >= 0 && k < 3) lastPumpUseMs[k] = millis();
@@ -7845,7 +7882,7 @@ void stateMachineTick() {
           logEvent("ESP1", "ACT", String("EXERCISE|") + (pendingExercise.acked ? "NODONE|" : "NOACK|") + (k >= 0 && k < 3 ? EX_NAME[k] : "?"));
           firebaseRemoteExerciseDone("failed", pendingExercise.acked ? "ESP2 never reported done" : "ESP2 never acknowledged");
           pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false; pendingExercise.acked = false;
-          esp2SetPower(false); setState(IDLE_STATE);
+          bankSetPower(false); setState(IDLE_STATE);
         }
       }
       break;
@@ -7854,19 +7891,15 @@ void stateMachineTick() {
       // Fast loop is disabled once ESP2_COMM_LOST is latched -- the 20-min slow-retry owns recovery now,
       // so any trigger that lands us here just falls back to idle (no relay hammering). (sec.18.9)
       if (esp2CommLost) { setState(IDLE_STATE); break; }
-      // ESP2 recovery escalation ladder (sec.18.9 / CLAUDE.md): try the cheap soft reset
-      // (RESET_SELF) first; fall back to the GPIO4 power-cycle only if ESP2 does not come back.
+      // ESP2 recovery escalation ladder (sec.18.9 / CLAUDE.md): the cheap soft reset (RESET_SELF) first,
+      // then the wired EN reset, then capped EN-reset retries. ESP2's supply is never switched.
       if (!esp2SoftResetTried) {
         esp2SoftResetTried = true;
         esp2ReinitUart();                          // reset ESP1's own UART first (RESET_SELF reply lands clean)
-        if (esp2Powered) {
-          sendEsp2("RESET_SELF");                  // ESP2 ACKs, goes SAFE, reboots, re-emits READY,ESP2
-          logEvent("ESP1", "RESET", "ESP2|SOFT|RESET_SELF");
-          esp2Available = false;                   // success = READY (handleEsp2Response), not the ACK
-          esp2RecoverMs = millis();
-        } else {
-          esp2Escalate();                          // unpowered: soft reset impossible -> capped cycle re-powers
-        }
+        sendEsp2("RESET_SELF");                    // ESP2 ACKs, goes SAFE, reboots, re-emits READY,ESP2
+        logEvent("ESP1", "RESET", "ESP2|SOFT|RESET_SELF");
+        esp2Available = false;                     // success = READY (handleEsp2Response), not the ACK
+        esp2RecoverMs = millis();
         break;
       }
       // Soft reset issued: success is detected in the READY branch of handleEsp2Response.
@@ -7875,8 +7908,9 @@ void stateMachineTick() {
         // Rung 2 (2 Dec 2026): pulse EN. A frozen ESP2 cannot answer RESET_SELF on the UART, but EN is a wire
         // and does not care. Preferred over the relay because it leaves the PCF8575 powered -- no inrush, no
         // relay wear, and the boards are not dropped onto the main battery on the way.
-        if (!esp2EnResetTried && esp2Powered) {
+        if (!esp2EnResetTried) {
           esp2EnResetTried = true;
+          bankSetPower(false, true);             // a silent ESP2 is not trusted with a powered bank
           esp2EnResets++;
           esp2EnResetPulse();
           logEvent("ESP1", "RESET", "ESP2|HW|EN_RESET");
@@ -7884,8 +7918,8 @@ void stateMachineTick() {
           esp2RecoverMs = nzMs(millis());        // the EN rung gets its own budget
           break;
         }
-        logEvent("ESP1", "RESET", esp2EnResetTried ? "ESP2|EN_RESET_FAILED|POWERCYCLE"
-                                                   : "ESP2|SOFT_FAILED|POWERCYCLE");
+        logEvent("ESP1", "RESET", esp2EnResetTried ? "ESP2|EN_RESET_FAILED|HARD_RESET"
+                                                   : "ESP2|SOFT_FAILED|HARD_RESET");
         esp2Escalate();
       }
       break;
@@ -7927,8 +7961,8 @@ void controlTick() {
     if (tag != lastTag) { if (tag) logEvent("ESP1", "CTRL", String("AC_BLOCKED|") + tag); lastTag = tag; }
     if (tag) return;
   }
-  // NOTE: ESP2 is OFF during idle (sec.18.8) -- do NOT gate on esp2Available here; a due
-  // column powers ESP2 up on demand below and the work order is sent once it reports READY.
+  // NOTE: the actuator bank is OFF during idle -- do NOT gate on bankUp here; a due column
+  // powers the bank on demand below and the work order is sent once ESP2 reports BANK,UP.
 
   uint16_t mod = minuteOfDay();
 
@@ -7999,12 +8033,19 @@ void controlTick() {
                     + "|now=" + hhmm(mod));
       continue;
     }
-    if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel())) {   // reservoir guard (sec.14.4.1)
-      // A1: latch so the fault/SMS fires ONCE per low episode (cleared on recovery in powerTick-
-      // style check below), not every loop while a column sits due over a low reservoir.
-      ctrlNote(c, "RES_LOW|res=" + String((int)sensor.resLevel) + "<" + String((int)resPauseLevel()));
-      if (!resLowLatched) { resLowLatched = true; raiseFault('M', "RES_LOW", "RESERVOIR"); }
-      continue;
+    /* RESERVOIR PROBE (3 Dec 2026, the owner): "condensation of the reserve tank: the head sensor is full of condensed
+     * water and makes a very wrong reading ... when the system tries to run it sees the tank is empty, especially early
+     * in the morning. Try and pump regardless, see if the water rises in the mix tank, then continue pumping; if the
+     * water stops rising, conclude the tank is empty." So a low reservoir reading no longer refuses the run (it used to:
+     * `continue` + RES_LOW Major/SMS). The run starts, and ESP2's own empty check decides during the fill: while the
+     * reservoir reads in its filter zone, a RES_EMPTY_WIN_MS (10 s) window in which the mixing tank does not rise
+     * RES_EMPTY_RISE_L (0.3 L) ends the fill as RES_EMPTY (Major + SMS, handled below) -- the transfer pump gives ~2 L
+     * in that time, so a working fill passes with room to spare. A fertigation whose fill ran dry skips its dose
+     * (INFO,DOSE_SKIPPED). The cost of a reservoir that IS empty: the transfer pump runs dry ~11 s, once per service
+     * window -- the run still marks its window serviced, so it is not retried in a loop. No RES_LOW alert here any more:
+     * a reading the owner says is usually condensation is not worth an SMS; RES_EMPTY is the real one. */
+    if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel())) {
+      ctrlNote(c, "RES_LOW_PROBE|res=" + String((int)sensor.resLevel) + "<" + String((int)resPauseLevel()));
     }
     // Nutrients at most once a day (2026-11-05): with several waterings a day every due window could otherwise
     // dose. decideFertigate() isn't asked once they've gone in today, so its NPK checks don't log for nothing.
@@ -8016,14 +8057,14 @@ void controlTick() {
     if (batteryLow) fert = false;                                  // low battery -> irrigation only (READY, not active)
 #endif
     setState(ACTIVE_STATE);                                        // nanoPaceTick sends ACTIVE on this transition
-    // OFF-during-idle (sec.18.8): queue the run, power ESP2 up, and let its READY dispatch the
+    // Bank OFF during idle: queue the run, power the actuator bank, and let ESP2's BANK,UP dispatch the
     // work order (stateMachineTick ACTIVE_STATE is the warm-up timeout safety net).
     pendingRun.active = true; pendingRun.colIdx = c; pendingRun.fertigate = fert;
     pendingRun.window = (int8_t)win;                               // -1 for a dosed batch finished outside a window
     runUiBegin(c, fert);                                           // pre-run receipt (shows during warm-up)
     esp2WarmupMs = millis();
-    if (esp2Available && esp2Powered) dispatchPendingRun();        // already up -> send immediately
-    else                              esp2SetPower(true);          // warm up; READY will dispatch
+    if (esp2Ready()) dispatchPendingRun();        // bank already up -> send immediately
+    else             bankSetPower(true);          // warm up; BANK,UP will dispatch
     return;                                                        // one column at a time
   }
 }
@@ -8131,7 +8172,8 @@ void healthTick() {
     s += "|WIFI:" + String(!wifiEnabled ? "off" : wifiConnected ? "up" : "dn");
     s += "|RTC:" + String(rtcOk ? "ok" : "x") + "|SD:" + String(sdOk ? "ok" : "x");
     s += "|NANO:" + String((sensor.lastNanoMs && millis() - sensor.lastNanoMs < NANO_LINK_STALE_MS) ? "ok" : "stale");
-    s += "|ESP2:" + String(esp2Powered ? (esp2Available ? "on" : "boot") : "off");
+    s += "|ESP2:" + String(esp2Available ? "on" : "silent");
+    s += "|BANK:" + String(bankPowered ? (bankUp ? "up" : "starting") : "off");
     s += "|SOILA:" + String(sensor.soil[0]) + "|SOILB:" + String(sensor.soil[1]);
     logEvent("ESP1", "HEALTH", s);
   }
@@ -8790,7 +8832,7 @@ void bswTick() {
  *  boards on main, and the same steps run again -- without a second text, after the hold-up has
  *  recharged, and at most BSW_LATCH_STRIKES times, because each switch-caused reset is a strike.
  * ========================================================================== */
-bool backupHoldsEsp2() {
+bool backupHoldsBank() {
   return bkState == BK_SWITCHING || bkState == BK_ACTIVE || bkState == BK_RETURNING;
 }
 const char *bkName(BkState s) {
@@ -8868,11 +8910,11 @@ void backupTick() {
           if (!alerted && gsm.queued() == 0) { alerted = true; bkSaveAlerted(true); }   // it left the modem
         } else {
           retryAt = now + BACKUP_RETRY_MS;                  // failed or lost: not straight back on
-          esp2SetPower(false);
+          bankSetPower(false);
         }
         break;
       case BK_SWITCHING:
-        esp2SetPower(true);
+        bankSetPower(true);
         break;
       case BK_ACTIVE:
         sendSMS(String("INFO: Now running on the BACKUP battery.\n") + smsPlain(bkVolts()));
@@ -8885,13 +8927,14 @@ void backupTick() {
         break;
       case BK_IDLE:
         retryAt = 0;
-        if (from != BK_ALERT && from != BK_WAIT) esp2SetPower(false);
+        if (from != BK_ALERT && from != BK_WAIT) bankSetPower(false);
         sendSMS(String("INFO: Back on the MAIN battery.\n") + smsPlain(bkVolts()));
         break;
     }
   }
-  // ESP2 boots first, and a frame can be lost: repeat until it confirms. Both commands are idempotent.
-  if ((bkState == BK_SWITCHING || bkState == BK_RETURNING) && esp2Available && esp2Powered &&
+  // The bank comes up first (BANK,UP), and a frame can be lost: repeat until it confirms. Both commands are
+  // idempotent.
+  if ((bkState == BK_SWITCHING || bkState == BK_RETURNING) && esp2Ready() &&
       (!lastSendMs || now - lastSendMs >= BACKUP_RESEND_MS)) {
     lastSendMs = now ? now : 1;
     sendEsp2(bkState == BK_SWITCHING ? "BATTBK,ON" : "BATTBK,OFF");
@@ -8913,7 +8956,7 @@ void scheduleTick() {
     currentDayStamp = ds;
     logKeepFrom = dayStamp(now - TimeSpan(LOG_KEEP_DAYS, 0, 0, 0));   // CSV logs kept in Firebase from this day on
     faultsToday[0] = faultsToday[1] = faultsToday[2] = 0;
-    nanoResetsToday = 0; esp2PowerCycles = 0; nanoHwResetsToday = 0;   // the rung-3 daily cap resets too
+    nanoResetsToday = 0; esp2HwResetsToday = 0; nanoHwResetsToday = 0;   // the rung-3 daily cap resets too
     reportSentToday = false; nanoDailyResetDone = false;
     energyConsumedWh = energyChargedWh = 0.0;  // reset daily energy totals (B2)
     for (int c = 0; c < NUM_COLUMNS; c++) {
@@ -9100,7 +9143,7 @@ void uploadTick() {
  *  HEARTBEAT  (freshness; Nano silence does NOT trigger reset, sec.18.9.5.0.1)
  * ========================================================================== */
 void heartbeatTick() {
-  // No silence alerts / ESP2 recovery while manually Testing -- a heartbeat lapse must not power-cycle
+  // No silence alerts / ESP2 recovery while manually Testing -- a heartbeat lapse must not reset
   // ESP2 or alert mid-test (ESP2 heartbeats continuously in test mode; the Testing header shows link state).
   if (sysState == TEST_MODE) return;
   // Nano silence: alert/count ONCE per outage (Nano's own WDT self-recovers, sec.18.9.5.0.1).
@@ -9112,7 +9155,7 @@ void heartbeatTick() {
     smsFault('m', "NANO_SILENCE", "");                         // one-shot (queued, non-blocking)
   }
   // ESP2 silence: major fault + recovery. Inherently one-shot (esp2Available latches false
-  // until ESP2 speaks again). RECOVERY_STATE drives the power-cycle (no longer a dead end).
+  // until ESP2 speaks again). RECOVERY_STATE drives the EN-reset ladder (no longer a dead end).
   if (esp2Available && millis() - lastEsp2Ms > HEARTBEAT_TIMEOUT_MS) {
     // Don't declare silence on missed heartbeats alone -- actively probe first. A working ESP2 whose
     // frames were dropped answers a STATUS_REQ; each reply refreshes lastEsp2Ms + clears silenceProbes.
@@ -9126,7 +9169,7 @@ void heartbeatTick() {
     }
     esp2Available = false; silenceProbes = 0;
     raiseFault('M', "ESP2_SILENCE", "ESP2");                  // counts + queued SMS (sec.12.1.1)
-    // Start the recovery ladder fresh (soft reset first, then power-cycle).
+    // Start the recovery ladder fresh (soft reset first, then the EN reset).
     if (sysState != EMERGENCY_STOP) { esp2SoftResetTried = false; esp2EnResetTried = false; setState(RECOVERY_STATE); }
   }
 }
@@ -9330,7 +9373,8 @@ void telemetryCollect() {
   telem.state = sysState; telem.woActive = wo.active;
   // Diagnostics mirror. Ages are computed HERE (core 1) rather than published as raw millis(),
   // which is meaningless to a browser on a different clock.
-  telem.esp2Avail = esp2Available; telem.esp2Pwr = esp2Powered; telem.esp2Lost = esp2CommLost;
+  telem.esp2Avail = esp2Available; telem.esp2Pwr = bankPowered; telem.esp2Lost = esp2CommLost;
+  telem.bankUp_ = bankUp;
   telem.esp2AgeMs = lastEsp2Ms ? (millis() - lastEsp2Ms) : 0xFFFFFFFF;
   telem.nanoAgeMs = sensor.lastNanoMs ? (millis() - sensor.lastNanoMs) : 0xFFFFFFFF;
   telem.gsmHealthAgeMs = lastGsmHealthMs ? (millis() - lastGsmHealthMs) : 0xFFFFFFFF;
@@ -10032,7 +10076,7 @@ static bool firebaseUploadLiveOnce() {
 
   JsonObject system = doc.createNestedObject("system");
   system["state"] = stateLabel(t.state, t.actDisabled);
-  system["firmware"] = "web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup)";   // the dashboard names the firmware it is talking to
+  system["firmware"] = "web v.4 (2026-12-03c Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe)";   // the dashboard names the firmware it is talking to
   system["fwVersion"] = FW_ID + 5;                 // CLOUD OTA (3 Dec 2026): what an FW_UPDATE is matched against
   // 18 Nov 2026 (website parity): this boot's reset reason, starts today, seconds since this start, and the two
   // watering thresholds, which the website could only ask for before.
@@ -10044,6 +10088,9 @@ static bool firebaseUploadLiveOnce() {
   // 18 Nov 2026: the default Too wet line and the reservoir pause (each column's own lines are under its zone).
   system["soilWetPct"]   = soilWetPct;
   system["resPausePct"]  = (int)resPauseLevel();
+  // RESERVOIR PROBE (3 Dec 2026): under the pause a run is no longer refused, it starts and ESP2 checks the water is
+  // really there. The website words its reservoir warnings by this key (absent = older firmware, which pauses).
+  system["resProbe"]     = true;
   system["masterWorkOrderActive"] = t.woActive;
   // The dashboard has a Power Source tile; without this key it reads "--". The rig runs from the
   // battery bank, with the inverter raised only for AC pumps during a run.
@@ -10243,10 +10290,10 @@ static bool firebaseUploadLiveOnce() {
   // Lock Screen status (Part 2, item M). The website shows it, and since 2026-11-05 can set it with LCD_LOCK.
   dsy["lcdLocked"] = lcdLocked;
   // 2 Dec 2026. The three facts that prove this build is the one running, and that its two new wires work:
-  //   esp2AlwaysOn  -- the power model in force (false = the old OFF-during-idle build)
+  //   esp2AlwaysOn  -- always true since 3 Dec 2026: ESP2 is never switched; diagnostics.esp2.bank* is GPIO4
   //   nanoHwResets  -- GPIO32 pulses today (0 is the healthy value; non-zero means the Nano needed rung 3)
   //   esp2EnResets  -- GPIO14 pulses since boot (0 is healthy; non-zero means ESP2 froze and was reset)
-  dsy["esp2AlwaysOn"] = (bool)ESP2_ALWAYS_ON;
+  dsy["esp2AlwaysOn"] = true;                  // ESP2 on permanent power; GPIO4 switches only the actuator bank
   dsy["nanoHwResets"] = (uint16_t)nanoHwResetsToday;
   dsy["esp2EnResets"] = esp2EnResets;
   // Water learning (2 Dec 2026): false means shadow mode -- the learner reports but WATER_BUDGET_L still decides.
@@ -10284,7 +10331,9 @@ static bool firebaseUploadLiveOnce() {
 
   JsonObject de2 = dg.createNestedObject("esp2");
   de2["available"]         = t.esp2Avail;
-  de2["powered"]           = t.esp2Pwr;
+  de2["powered"]           = true;               // ESP2 is on permanent power (3 Dec 2026)
+  de2["bankPowered"]       = t.esp2Pwr;          // GPIO4: the actuator bank (PCF8575 + relay board)
+  de2["bankUp"]            = t.bankUp_;          // ...and ESP2 has set it all-OFF and said BANK,UP
   de2["communicationLost"] = t.esp2Lost;
   de2["lastResponseAgeMs"] = t.esp2AgeMs;
 
@@ -11834,10 +11883,8 @@ void firebaseCommandTick() {
         firebaseQueueStatus(c.id, "rejected", why);
         logEvent("FIREBASE", "REJECT", String("FORCE|NOT_IDLE|") + why); continue;
       }
-      if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel())) {
-        firebaseQueueStatus(c.id, "rejected", "reservoir too low");
-        logEvent("FIREBASE", "REJECT", "FORCE|RES_LOW"); continue;
-      }
+      // (No "reservoir too low" rejection since 3 Dec 2026: the run is armed and, if the reading is still low when it
+      // fires, starts as a probe -- RESERVOIR PROBE in controlTick; forceTick logs it.)
       // ARM the same countdown the LCD uses rather than dispatching now. The operator gets visible
       // proof the rig received the request (LCD "FORCE RUN ARMED" + the published countdown), either
       // surface can abort it, and forceTick() re-checks the safety gate at FIRE time -- so a fault or
@@ -11929,8 +11976,8 @@ void firebaseCommandTick() {
       continue;
     }
     // ---- DIAG_SWEEP: pull ESP2's raw sensor values for the dashboard diagnostics tab ------------
-    // Reads only -- CAL_START/CAL_STOP sample sensors, they actuate nothing. It does power ESP2 up,
-    // which is why it is idle-only and time-boxed.
+    // Reads only -- CAL_START/CAL_STOP sample sensors, they actuate nothing, and the actuator bank stays
+    // OFF. Idle-only and time-boxed so a browser cannot keep ESP2 streaming.
     if (!strcmp(c.type, "DIAG_SWEEP")) {
       unsigned long ms = (c.seconds > 0) ? (unsigned long)c.seconds * 1000UL : DIAG_REMOTE_DEFAULT_MS;
       if (ms > DIAG_REMOTE_MAX_MS) ms = DIAG_REMOTE_MAX_MS;
@@ -11973,9 +12020,9 @@ void firebaseCommandTick() {
       puRow = row;
       puSeconds = secs;
       strlcpy(puCmdId, c.id, sizeof(puCmdId));
-      esp2SetPower(true);                    // power ESP2 -> boot -> TEST,ENTER retries in pulseTick
+      bankSetPower(true);                    // power the bank -> BANK,UP -> TEST,ENTER retries in pulseTick
       esp2TestArmed = false; testArmPending = false; testArmTries = 0; lastTestArmMs = 0;
-      esp2WarmupMs = millis();               // prime reference (TEST_PRIME_MS)
+      esp2WarmupMs = millis();
       puArmMs = millis();
       puPhase = PU_ARM; testServoDoneRow = -1; puServoFailWhy[0] = '\0';
       wlPulseStarting(row);                  // this column is about to get water with no run behind it
@@ -12361,7 +12408,7 @@ void firebaseCommandTick() {
         firebaseQueueStatus(c.id, "completed", "nano soft reset requested");
       } else if (!strcmp(c.arg, "esp2")) {
         { const char *busy = rebootBusyReason(); if (busy) { firebaseQueueStatus(c.id, "rejected", busy); continue; } }
-        sendEsp2("RESET_SELF");                          // soft first; the ladder power-cycles if it stays dark
+        sendEsp2("RESET_SELF");                          // soft first; the ladder EN-resets it if it stays dark
         esp2SoftResetTried = true; esp2RecoverMs = millis();
         logEvent("FIREBASE", "CMD", "REBOOT|ESP2");
         firebaseQueueStatus(c.id, "completed", "esp2 soft reset sent");
@@ -12438,8 +12485,8 @@ void firebaseCommandTick() {
     strlcpy(fbRemoteExerciseId, c.id, sizeof(fbRemoteExerciseId));
     esp2WarmupMs = millis();
     setState(ACTIVE_STATE);
-    if (esp2Available && esp2Powered) dispatchPendingExercise();   // already up
-    else                              esp2SetPower(true);          // warm up; READY dispatches
+    if (esp2Ready()) dispatchPendingExercise();   // bank already up
+    else             bankSetPower(true);          // warm up; BANK,UP dispatches
     firebaseQueueStatus(c.id, "accepted", (String(exerciseRunS) + " second pump test started").c_str());
     logEvent("FIREBASE", "CMD", String("PUMP_TEST|") + EX_NAME[pump]);
   }
@@ -13475,19 +13522,19 @@ void raiseFault(char tier, const char *code, const char *loc) {
     runNoteErr(String(code) + " " + loc + " @" + run.stage);
   lastFaultMsg = String(code) + " " + loc;
   lastFaultTime = tsString();
-  // Faults preempt the Settings/Testing UI; never leave a manually-held relay ON. Also drop
-  // ESP2 power (OFF-during-idle) so the executor doesn't sit powered after a Testing abort.
+  // Faults preempt the Settings/Testing UI; never leave a manually-held relay ON. Also cut the
+  // actuator bank (off at idle) so it doesn't sit powered after a Testing abort.
   if (uiMode == UI_TEST) {
-    sendEsp2("TEST,EXIT"); testArmPending = false; esp2SetPower(false);
+    sendEsp2("TEST,EXIT"); testArmPending = false; bankSetPower(false);
     if (sysState == TEST_MODE) setState(IDLE_STATE);
   }
-  if (uiMode == UI_DIAG) {                          // fault while in Sensor Diag: stop streams + power ESP2 off
-    diagStopStream(); esp2SetPower(false);
+  if (uiMode == UI_DIAG) {                          // fault while in Sensor Diag: stop streams (the bank was never on)
+    diagStopStream();
   }
   // Same for Calibration. It has no confirm dialogs, so the preempt below always closes it; left running,
-  // ESP2 stays powered with its CAL stream live, and it then refuses the next work order as BUSY,CAL until
+  // ESP2 keeps its CAL stream live, and it then refuses the next work order as BUSY,CAL until
   // the retries run out and RECOVERY_STATE resets it.
-  if (uiMode == UI_CAL) { if (calOpen) calCloseTarget(); esp2SetPower(false); }
+  if (uiMode == UI_CAL) { if (calOpen) calCloseTarget(); bankSetPower(false); }
   // Non-critical faults wait BEHIND an open confirm dialog (companion spec §B.3.1); Critical
   // force-dismisses (handled in enterEmergencyStop below). resetConfirm (the Reboot-ESP1 double-
   // confirm) is handled identically to restoreConfirm everywhere else in settingsButton() and is
@@ -13504,7 +13551,7 @@ void raiseFault(char tier, const char *code, const char *loc) {
 }
 
 void enterEmergencyStop(bool cutPower) {
-  // stop all actuators (sec.22.3) then optionally cut ESP2 power (sec.23.1.1)
+  // stop all actuators (sec.22.3) then optionally cut the actuator bank, GPIO4 (sec.23.1.1)
   bswNoteCut(1, -1, 0);                                // before STOP_ALL: it may be the last thing we do
   if (uiMode == UI_CAL && calOpen) calCloseTarget();   // the Nano keeps its CAL stream otherwise
   esp2Serial.print(FRAME_START); esp2Serial.print(",STOP_ALL,"); esp2Serial.println(FRAME_END);
@@ -13529,7 +13576,7 @@ void enterEmergencyStop(bool cutPower) {
   // path already does this; the E-stop path did not.
   if (forceCmdId[0]) { firebaseQueueStatus(forceCmdId, "failed", "aborted by emergency stop"); forceCmdId[0] = 0; }
   forceMask = 0;
-  if (cutPower) esp2SetPower(false, true);        // (sec.23.1.1) -- FORCE immediate cut (bypass min-on hold)
+  if (cutPower) bankSetPower(false, true);        // (sec.23.1.1) -- FORCE immediate cut (bypass min-on hold)
   runUiAbort("EMERGENCY_STOP");                   // close the run UI so the E-stop prompt owns the screen
   editConfirm = false; restoreConfirm = false; resetConfirm = false; editDirty = false;   // force-dismiss + auto-discard (§B.3.1)
   // Take over the screen with the recovery prompt (Part B): leave any Settings/Testing UI,
@@ -13583,7 +13630,7 @@ void enterFaultHold(const char *code, const char *loc) {
   esp2Held = true; faultRecovSel = steerRelease ? 1 : 0;   // default cursor: Release when steering, else Hold
   runUiAbort(code);                                    // close the run UI so the recovery menu is reachable
   editConfirm = false; restoreConfirm = false; resetConfirm = false; editDirty = false;   // force-dismiss any open dialog (§B.3.1)
-  // ESP2 STAYS POWERED (it holds the tank) -- do NOT esp2SetPower(false) here.
+  // The actuator bank STAYS POWERED while ESP2 holds the run for RESUME -- do NOT bankSetPower(false) here.
   uiMode = UI_DATA; lcdPage = PAGE_FAULT; wakeBacklight();
   setState(EMERGENCY_STOP);                            // halted; the held UI/buttons branch on esp2Held
 }
@@ -13640,7 +13687,7 @@ void cancelRun(int mode, const char *whyIn, bool isAuto) {
   }
 
   runUiAbort("CANCELLED");                                       // release the run screen
-  esp2SetPower(false);                                           // OFF-during-idle
+  bankSetPower(false);                                           // the bank is off at idle
   setState(IDLE_STATE);
   uiMode = UI_DATA; lcdPage = PAGE_HOME; wakeBacklight();
 }
@@ -13964,7 +14011,7 @@ static void pestRender(const CalTgt &t) {
 void enterCal() {
   if (sysState != IDLE_STATE) return;            // idle-only lockout (§A.6)
   uiMode = UI_CAL; calSel = 0; calOpen = false; calStep = 0;
-  esp2SetPower(true);                            // power ESP2 so its sensors/pumps are reachable
+  bankSetPower(true);                            // the bank: Calibration's primes and rate runs move relays
   logEvent("ESP1", "CAL", "ENTER");
 }
 
@@ -14168,7 +14215,7 @@ void calButton(int i) {
   if (!calOpen) {                                  // browsing the target list
     if (i == 0)      { do { calSel = (calSel + CAL_TGT_COUNT - 1) % CAL_TGT_COUNT; } while (!calTgtVisible(calSel)); }
     else if (i == 1) { do { calSel = (calSel + 1) % CAL_TGT_COUNT; } while (!calTgtVisible(calSel)); }
-    else if (i == 3) { esp2SetPower(false); uiMode = UI_MENU; logEvent("ESP1", "CAL", "EXIT"); }
+    else if (i == 3) { bankSetPower(false); uiMode = UI_MENU; logEvent("ESP1", "CAL", "EXIT"); }
     else if (i == 2) calOpenTarget();
     return;
   }
@@ -14619,9 +14666,9 @@ void lcdRenderCal() {
 /* =============================================================================
  *  SENSOR DIAG  (Settings > Sensor Diag)  --  read-only RAW viewer, all 3 controllers.
  *  Nano + ESP1 raw are already on hand (SensorData raw fields incl. per-probe soil, battery ADC).
- *  ESP2's sensors are NOT streamed in normal operation, so the ESP2 pages power ESP2 up and
- *  CAL-stream each sensor's raw value one-at-a-time (pH/EC/ACS/PZEM/flow), reusing the calibration
- *  transport. Purely diagnostic: no actuators driven, ESP2 powered only while the screen is open.
+ *  ESP2's sensors are NOT streamed in normal operation, so the ESP2 pages CAL-stream each sensor's
+ *  raw value one-at-a-time (pH/EC/ACS/PZEM/flow), reusing the calibration transport. Purely
+ *  diagnostic: no actuators driven, and the actuator bank (GPIO4) stays OFF.
  * ========================================================================== */
 // Stop the ESP2 CAL sweep (close the open id) without touching power / uiMode.
 void diagStopStream() {
@@ -14634,24 +14681,23 @@ void enterDiag() {
   uiMode = UI_DIAG; diagPage = 0;
   for (int k = 0; k < DIAG_ESP2_N; k++) { diagEsp2Raw[k] = 0; diagEsp2Valid[k] = false; diagEsp2Ms[k] = 0; }
   diagEsp2Idx = -1; diagEsp2DwellMs = 0; diagEsp2Streaming = false;
-  // ESP2 sensors aren't sent normally -> power ESP2 so its pages can CAL-stream (idle-only; a run /
-  // held fault makes it reply BUSY). Automation is already paused in any Settings mode. The sweep
-  // self-starts in diagTick. (Soil is per-probe in the normal packet -- no sweep needed.)
-  if (sysState == IDLE_STATE && !wo.active && !esp2Held) esp2SetPower(true);
+  // ESP2 sensors aren't sent normally -> its pages CAL-stream them (idle-only; a run / held fault makes it
+  // reply BUSY). ESP2 is always powered and Sensor Diag moves no relay, so the actuator bank stays OFF
+  // (3 Dec 2026). Automation is already paused in any Settings mode. The sweep self-starts in diagTick.
+  // (Soil is per-probe in the normal packet -- no sweep needed.)
   logEvent("ESP1", "DIAG", "ENTER");
 }
 
 void exitDiag() {
-  diagStopStream();
-  esp2SetPower(false);                        // respects the min-on / deferred-off logic
+  diagStopStream();                           // (the bank was never powered for Sensor Diag)
   uiMode = UI_MENU;
   logEvent("ESP1", "DIAG", "EXIT");
 }
 
 /* Start a headless sweep for the dashboard. Same round-robin the LCD page uses -- diagTick() now
  * runs whenever EITHER the LCD Sensor Diag screen is open or this window is live, so there is one
- * implementation rather than two that can disagree. Bounded: it powers ESP2 up, sweeps, and hands
- * it back, because ESP2 is normally OFF at idle and must not be left running by a browser. */
+ * implementation rather than two that can disagree. Bounded, so a browser cannot leave ESP2 streaming.
+ * It reads sensors only: the actuator bank stays OFF (3 Dec 2026). */
 bool diagRemoteStart(unsigned long ms, const char **why) {
   // New-F1 (audit): split out so DIAG_SWEEP's Firebase rejection can name which condition actually
   // failed, matching the FORCE_RUN/TEST_PULSE idle-gates instead of the one flat "not safely idle"
@@ -14664,12 +14710,11 @@ bool diagRemoteStart(unsigned long ms, const char **why) {
   for (int k = 0; k < DIAG_ESP2_N; k++) { diagEsp2Raw[k] = 0; diagEsp2Valid[k] = false; diagEsp2Ms[k] = 0; }
   diagEsp2Idx = -1; diagEsp2DwellMs = 0; diagEsp2Streaming = false;
   diagRemoteUntilMs = millis() + ms;
-  esp2SetPower(true);
   logEvent("ESP1", "DIAG", String("REMOTE|START|") + (ms / 1000) + "s");
   return true;
 }
 
-// Close a remote sweep and power ESP2 back down. Safe to call when none is running.
+// Close a remote sweep. Safe to call when none is running.
 void diagRemoteTick() {
   if (!diagRemoteUntilMs) return;
   bool expired = (long)(millis() - diagRemoteUntilMs) >= 0;
@@ -14678,12 +14723,7 @@ void diagRemoteTick() {
   if (!expired && !preempted) return;
   diagStopStream();
   diagRemoteUntilMs = 0;
-  // HAND ESP2 OVER rather than switching it off when something preempted us. If the LCD diag page is
-  // what preempted, enterDiag() has already powered ESP2 up for it earlier in this same loop --
-  // powering down here would be deferred by the min-on hold and then executed ~10 s later, killing
-  // the page the operator just opened. exitDiag() owns the power-down in that case, and a run or a
-  // fault likewise owns ESP2 once it has taken it. Only a clean expiry powers it down here.
-  if (!preempted) esp2SetPower(false);
+  // Nothing to power down: a sweep never powers the actuator bank (3 Dec 2026).
   logEvent("ESP1", "DIAG", expired ? "REMOTE|DONE" : "REMOTE|PREEMPTED");
 }
 
@@ -14864,7 +14904,7 @@ void handleButtons() {
       estopComboLatch = true;
       if (uiMode == UI_TEST) { sendEsp2("TEST,EXIT"); testArmPending = false; }
       logEvent("ESP1", "CMD", "ESTOP|MODE+BACK");
-      enterEmergencyStop(true);                    // stops actuators, cuts ESP2 power, shows recovery
+      enterEmergencyStop(true);                    // stops actuators, cuts the actuator bank, shows recovery
     }
     for (int i = 0; i < 5; i++) last[i] = digitalRead(pins[i]);   // swallow these edges
     return;
@@ -15061,16 +15101,16 @@ void handleButtons() {
 }
 
 // Leave any Settings/Testing/Calibration/Diag screen back to the data view, cleaning up whatever the
-// mode held (ESP2 power, CAL streams, open dialogs, unsaved edit) so normal automation resumes.
+// mode held (actuator bank, CAL streams, open dialogs, unsaved edit) so normal automation resumes.
 void settingsLeaveToData() {
-  if (uiMode == UI_TEST) {                     // leaving Testing: stop + power ESP2 off
-    sendEsp2("TEST,EXIT"); testArmPending = false; esp2SetPower(false);
+  if (uiMode == UI_TEST) {                     // leaving Testing: stop + actuator bank off
+    sendEsp2("TEST,EXIT"); testArmPending = false; bankSetPower(false);
     if (sysState == TEST_MODE) setState(IDLE_STATE);
-  } else if (uiMode == UI_CAL) {               // leaving Calibration: stop stream + power ESP2 off
+  } else if (uiMode == UI_CAL) {               // leaving Calibration: stop stream + actuator bank off
     if (calOpen) calCloseTarget();
-    esp2SetPower(false); logEvent("ESP1", "CAL", "EXIT");
-  } else if (uiMode == UI_DIAG) {              // leaving Sensor Diag: stop streams + power ESP2 off
-    diagStopStream(); esp2SetPower(false); logEvent("ESP1", "DIAG", "EXIT");
+    bankSetPower(false); logEvent("ESP1", "CAL", "EXIT");
+  } else if (uiMode == UI_DIAG) {              // leaving Sensor Diag: stop streams (the bank was never on)
+    diagStopStream(); logEvent("ESP1", "DIAG", "EXIT");
   }
   // Cancel any open dialog / discard an in-progress edit (nothing is committed on a fail-safe exit).
   editConfirm = false; restoreConfirm = false; resetConfirm = false;
@@ -15349,21 +15389,20 @@ void settingsButton(int i) {
         uiMode = UI_DATA;                                      // back to data view (automation unaffected)
       }
       else if (setSel == SET_TESTING) {
-        // Idle-only (spec sec.18.10.8.1). Power ESP2 via the GPIO4 relay, PRIME it (let it
-        // boot), then send TEST,ENTER repeatedly until it ACKs -- the single boot READY can be
-        // lost on a cold relay power-up (see testHoldTick arming retry).
+        // Idle-only (spec sec.18.10.8.1). Power the actuator bank via the GPIO4 relay, wait for
+        // BANK,UP, then send TEST,ENTER repeatedly until ESP2 ACKs (see testHoldTick arming retry).
         if (sysState != IDLE_STATE) return;
         if (actuationsDisabled) {                              // the lockout means nothing energizes; the row says so
           logEvent("ESP1", "ACT", "TEST|BLOCKED|ACTUATIONS_OFF");
           return;
         }
-        esp2SetPower(true);                                    // power ESP2 -> boot
+        bankSetPower(true);                                    // power the actuator bank -> BANK,UP
         testArmPending = true;
         esp2TestArmed = false; testArmTries = 0; lastTestArmMs = 0;
-        esp2WarmupMs = millis();                               // prime reference (TEST_PRIME_MS)
+        esp2WarmupMs = millis();
         setState(TEST_MODE);
         uiMode = UI_TEST; testSel = 0; testOnBit = -1;
-        // No immediate send: the primed retry in testHoldTick owns arming (after TEST_PRIME_MS).
+        // No immediate send: the retry in testHoldTick owns arming (once the bank is up).
       }
       else if (setSel == SET_BATTSW) {                          // clear a latched battery-switch fault
         if (sysState != IDLE_STATE || !bswLatched) return;      // idle-only; nothing to clear otherwise
@@ -15409,7 +15448,7 @@ void settingsButton(int i) {
     else if (i == 1) { do { testSel = (testSel + 1) % TEST_ROWS; } while (!testRowVisible(testSel)); }              // DOWN
     else if (i == 3) {                                         // BACK exit Testing
       sendEsp2("TEST,EXIT"); testOnBit = -1; testArmPending = false;
-      esp2SetPower(false);                                     // power ESP2 back off (idle model)
+      bankSetPower(false);                                     // actuator bank back off (off at idle)
       if (sysState == TEST_MODE) setState(IDLE_STATE);
       uiMode = UI_MENU;
     }
@@ -15640,7 +15679,7 @@ static void pulseFinish(bool ok, const char *why) {
   puPhase = PU_NONE; puRow = -1; puFlowSeen = false; puFlowPulses = 0; puHoldMode = false;
   puLevelSeen = false; puLevelL = 0.0f;
   if (wasHold) testHoldLatched = true;     // no re-arm until the page sends want:false (see its declaration)
-  esp2SetPower(false);
+  bankSetPower(false);
   if (sysState == TEST_MODE) setState(IDLE_STATE);
 
   /* Turn the meter count into the answer the operator actually wants: did fluid move? A row with no
@@ -15717,7 +15756,7 @@ void pulseTick() {
           !pendingRun.active && !pendingExercise.active && !esp2Held && fcPhase == FP_NONE && !fbRemoteExerciseId[0] &&
           !(testRowUsesInverter(row) && secBattBlocksAc())) {
         puRow = row; puHoldMode = true; puCmdId[0] = '\0';
-        esp2SetPower(true);
+        bankSetPower(true);
         esp2TestArmed = false; testArmPending = false; testArmTries = 0; lastTestArmMs = 0;
         esp2WarmupMs = millis();
         puArmMs = millis();
@@ -15761,7 +15800,7 @@ void pulseTick() {
       return;
     }
     if (millis() - puArmMs > PULSE_ARM_TIMEOUT_MS) { pulseFinish(false, "ESP2 never entered test mode"); return; }
-    if ((unsigned long)(millis() - esp2WarmupMs) >= TEST_PRIME_MS
+    if (esp2Ready()
         && (unsigned long)(millis() - lastTestArmMs) >= TEST_ARM_RETRY_MS
         && testArmTries < TEST_ARM_MAX_TRIES) {
       lastTestArmMs = millis(); testArmTries++;
@@ -15814,11 +15853,10 @@ void testHoldTick() {
   if (uiMode != UI_TEST) return;
 
   // ---- Primed arming: prove ESP2 is actually in TEST mode before relying on HOLD ----
-  // After the GPIO4 power-on prime (TEST_PRIME_MS, lets ESP2 finish booting), re-send
-  // TEST,ENTER every TEST_ARM_RETRY_MS until ESP2 confirms with ACK,TEST,ENTER (esp2TestArmed).
-  // This is the actual fix: the single boot-time READY is easily lost on a cold relay power-up.
+  // Once the bank is up (BANK,UP after the GPIO4 power-on), re-send TEST,ENTER every TEST_ARM_RETRY_MS
+  // until ESP2 confirms with ACK,TEST,ENTER (esp2TestArmed): one frame can be lost on the wire.
   if (!esp2TestArmed && testArmTries < TEST_ARM_MAX_TRIES
-      && (unsigned long)(millis() - esp2WarmupMs) >= TEST_PRIME_MS
+      && esp2Ready()
       && (unsigned long)(millis() - lastTestArmMs) >= TEST_ARM_RETRY_MS) {
     lastTestArmMs = millis();
     testArmPending = false;
@@ -16216,7 +16254,7 @@ void lcdRenderSettings() {
 
   if (uiMode == UI_TEST) {
     // Header reflects the REAL arming state, not just the heartbeat:
-    //  ESP2 DOWN   = no heartbeat (ESP2 off / link both-ways or RX dead)
+    //  ESP2 DOWN   = no heartbeat (ESP2 frozen / link both-ways or RX dead)
     //  ARMING...   = ESP2 alive, waiting for it to confirm TEST mode (priming/retrying)
     //  NO ACK!     = ESP2 alive but not ACKing TEST,ENTER after several tries (suspect ESP1->ESP2 TX)
     //  (dead-man)  = confirmed in TEST mode, relays controllable

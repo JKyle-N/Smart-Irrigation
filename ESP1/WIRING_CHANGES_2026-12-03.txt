@@ -1,0 +1,86 @@
+================================================================================
+ ESP1 / ESP2 WIRING CHANGES -- 3 Dec 2026
+ For firmware `web v.4 (2026-12-03b ...)` and later (03c) on BOTH ESP1 and ESP2 (flash them together).
+ Supersedes the GPIO14 part of WIRING_CHANGES_2026-12-02.txt. The GPIO32 -> Nano
+ RESET circuit in that file is unchanged and still correct.
+================================================================================
+
+The owner's two rules (3 Dec 2026):
+  1. GPIO4 is OFF while the rig is idle. It is ON only while it is being used.
+  2. ESP2 is powered all the time. ESP1 never switches ESP2's power; it only
+     resets ESP2 through the wire to its EN pin.
+
+--------------------------------------------------------------------------------
+ CHANGE 1 -- ESP2 onto the permanent supply; the GPIO4 relay feeds ONLY the bank
+--------------------------------------------------------------------------------
+ Before:  GPIO4 relay output --> ESP2 5V/VIN  AND  PCF8575 VCC  AND  relay board
+ After:   permanent 5 V ------> ESP2 5V/VIN
+          GPIO4 relay output --> PCF8575 VCC  AND  relay board VCC (and JD-VCC)
+
+ - Take ESP2's supply from the same always-on rail ESP1 and the Nano use.
+ - Leave the PCF8575 and the relay board on the GPIO4 relay. This is "the
+   actuator bank". The firmware turns it on only for a run, a pump exercise or
+   pump test, Testing, Calibration, a held fault waiting for RESUME, or the
+   backup-battery hold, and turns it off again when that ends.
+ - Keep ONE common ground for ESP1, ESP2, the Nano, the PCF8575 and the relay
+   board. The relay only switches the + side.
+ - SDA/SCL stay wired PCF8575 <-> ESP2 as before. While the bank is off the
+   PCF8575 simply does not answer; ESP2 knows (ESP1 tells it BANK,OFF) and does
+   not report that as a relay-board fault.
+ - A freshly powered PCF8575 starts with every pin HIGH, which on this
+   active-LOW board is "every relay off, P17 de-energized". Power-up is safe.
+ - The E-stop (MODE+BACK, website, Critical faults) still cuts GPIO4 at once.
+   The bank goes dead, and ESP2 now stays alive to report it.
+
+--------------------------------------------------------------------------------
+ CHANGE 2 -- GPIO14 -> ESP2 EN through a 2N2222 (replaces the plain wire)
+--------------------------------------------------------------------------------
+ WHY: with a plain wire, when ESP1 has no power its GPIO14 pin's protection
+ diode drags ESP2's EN down to about 1 V. ESP2 then sits in reset: it will not
+ boot and it will not take a USB upload ("Failed to connect ... No serial data
+ received"). ESP1 and the Nano still upload fine, which is exactly the symptom
+ seen on 3 Dec 2026. The transistor isolates the two boards.
+
+ Same circuit as the Nano reset (GPIO32), with ESP2 EN in place of Nano RESET:
+
+        ESP1 GPIO14 ---[ 1k ]---+--- base   (2N2222 / PN2222A / 2N3904)
+                                |
+                             [ 10k ]
+                                |
+                               GND
+
+        collector ---- ESP2 EN pin
+        emitter   ---- GND  (the common ground)
+
+   The 10k from base to GND is REQUIRED: it keeps the transistor off while
+   ESP1 boots or is unpowered.
+   Check the pin order on YOUR part's datasheet before soldering (PN2222A is
+   usually E-B-C with the flat face toward you; metal-can 2N2222 differs).
+   A BSS138 or 2N7000 also works (gate where the base is, drain to EN, source
+   to GND, same 1k and 10k). Not an IRFZ44N / IRF540 / IRF520.
+
+ THE FIRMWARE WORKS WITH EITHER WIRING, so you can flash before or after you
+ fit the transistor. Its reset pulse is LOW for 5 ms (what a plain wire
+ needs), then HIGH for 5 ms (what the transistor needs), then released. Each
+ wiring sees exactly one reset.
+
+--------------------------------------------------------------------------------
+ UPLOADING TO ESP2
+--------------------------------------------------------------------------------
+ - With the 2N2222 fitted: upload normally over USB. ESP1 can be on or off.
+ - Until it is fitted: either unplug the GPIO14 wire at ESP2's EN for the
+   upload, or keep ESP1 powered and running during the upload (its pin is then
+   released, high-impedance, and the upload works).
+ - If ESP1 is running and idle during an upload, it may notice that ESP2 is
+   silent and run its recovery: after about 2 minutes of silence it sends
+   RESET_SELF, then about 10 s later it pulses EN, which would cut a long
+   upload short. A normal upload takes well under a minute, but if one fails
+   part way, retry it, or switch ESP1 off (with the transistor fitted).
+
+--------------------------------------------------------------------------------
+ PIN MAP (ESP1) -- unchanged pins, new meanings
+--------------------------------------------------------------------------------
+   4  ACTUATOR BANK relay (PCF8575 + relay board). OFF at idle.  <<< was "ESP2 power"
+  14  ESP2 EN, through the 2N2222 (HIGH or open-drain LOW pulse = reset)
+  32  Nano RESET, through its transistor (unchanged)
+================================================================================

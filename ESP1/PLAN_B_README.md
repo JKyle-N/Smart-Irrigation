@@ -1,5 +1,40 @@
 # ESP1 Plan B: link rescue + today's log kept on the website (to be injected soon, NOT flashed)
 
+## 3 Dec 2026 (evening): RESERVOIR PROBE -- a low reservoir reading no longer refuses a run (host-tested; NOT on hardware)
+
+Backup: `..\..\Firmware_Backup_before_res_probe_2026-12-03\`. `FW_VERSION` `web v.4 (2026-12-03c)`.
+The owner: condensation fills the reservoir's ultrasonic head and it reads the tank empty, early mornings above all
+(cleaning the head fixes it). *"Try and pump regardless, see if the water rises from the mix tank then continue pumping;
+if the water stops rising then conclude the tank is empty."*
+- **ESP1:** the three `reservoirLow()` refusals are gone -- `controlTick` (scheduled; logs `RES_LOW_PROBE`, no more
+  `RES_LOW` Major/SMS), `forceTick` (logs `FORCE|RES_LOW_PROBE`), and the web `FORCE_RUN` ("reservoir too low"). The run
+  starts. Report: `system.resProbe = true`.
+- **ESP2 decides, with logic it already had:** while the reservoir reads in its filter zone (<= 18 %), a 10 s window in
+  which the mixing tank does not rise 0.3 L ends the fill as `RES_EMPTY ... by=RES_EMPTY_WINDOW` (Major + SMS); if it
+  rose, the next window opens. The transfer pump gives ~2 L per window, so a working fill passes easily.
+- **ESP2, new (the owner's choice):** a fertigation whose MAIN fill ends `RES_EMPTY` skips dose, mix, EC/pH and the
+  flush, and delivers the water that came in unfertilised (`woFillDry`, `INFO,DOSE_SKIPPED|by=RES_EMPTY|tank=<L>`).
+  ESP1 then clears `wo.fertigate` / `run.fert`, so the column is NOT stamped fed today and a later run can feed it.
+  This also covers a reservoir running out mid-fill, which used to get the full dose into less water.
+- **Cost of a reservoir that IS empty:** the transfer pump runs dry a few seconds, once per service window (the run
+  still marks its window serviced, so no retry loop). **Flash ESP1 and ESP2 together** (already required by bank power).
+- **Edge:** ESP2's window only runs while the reservoir reads <= 18 %. If the pause has been raised above 18 % and a
+  wrong reading sits between 18 % and the pause on a truly empty tank, the fill ends by the 20 s no-flow rule
+  instead, which HOLDS for the operator (as any fill that moves nothing does).
+- Website (`SITE_RELEASE 2026-12-03.1`): the reservoir warnings follow `system.resProbe` ("runs still start and check
+  it") and keep the old wording for older firmware. Gate: `npm run test:probe` in `..\Website_Dev` (`probe-check.js`;
+  the harness gained `nano fast on|off` and `run\esp2\pumps`).
+
+## 3 Dec 2026 (late): GPIO4 off at idle, ESP2 never power-cycled (host-tested on JohnbPC; NOT on hardware)
+
+Backup: `..\..\Firmware_Backup_before_bank_power_2026-12-03\`. `FW_VERSION` `web v.4 (2026-12-03b)` (now `03c`, the reservoir probe entry above).
+- GPIO4 is `BANK_PWR_PIN`: the PCF8575 + relay board only, OFF in IDLE_STATE, ON only while used
+  (`bankSetPower()`). ESP2 is on permanent power. Relay frames wait for ESP2's `BANK,UP` (`esp2Ready()`).
+- ESP2 recovery is RESET_SELF → EN pulse (GPIO14) → `esp2HardReset()` (5 per episode) → COMM_LOST + one EN reset
+  every 20 min. The power-cycle is gone. The EN pulse works with a plain wire or a 2N2222.
+- **Flash ESP1 and ESP2 together.** Wiring: `WIRING_CHANGES_2026-12-03.txt`. Details: CLAUDE.md Rule 6c,
+  reference §29.15.18. Gate: `npm run test:bank` in `..\Website_Dev`.
+
 ## 3 Dec 2026: cloud OTA plumbing + three device accounts (built and host-tested on JohnbPC; NOT on hardware)
 
 Backup of everything before this: `..\..\Firmware_Backup_before_ota_plumbing_2026-12-03\`.
