@@ -1,0 +1,294 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1190" viewBox="0 0 1600 1190" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>Crop rotation advice: block diagram (proposed)</title>
+<style>
+.h{font-weight:700;font-size:12.5px;fill:#111827}
+.hs{font-weight:700;font-size:11px;fill:#111827}
+.s{font-size:10.3px;fill:#1f2937}
+.m{font-size:9.5px;fill:#374151}
+.g{font-size:9.5px;fill:#6b7280}
+.r{font-size:10px;fill:#b91c1c}
+.rb{font-size:10px;fill:#b91c1c;font-weight:700}
+.c{text-anchor:middle}
+.sig{stroke:#374151;stroke-width:1.5;fill:none}
+.fb{stroke:#b91c1c;stroke-width:1.5;stroke-dasharray:6 4;fill:none}
+.lcd{font-family:Consolas, 'Courier New', monospace;font-size:14px;fill:#d9f99d}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#374151"/></marker>
+<marker id="af" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker>
+</defs>
+<rect width="1600" height="1190" fill="#ffffff"/>
+
+<!-- Title -->
+<text x="800" y="32" font-size="20" font-weight="700" fill="#111827" text-anchor="middle">Crop rotation advice — block diagram (a proposed addition to the system)</text>
+<text x="800" y="54" font-size="12.5" fill="#6b7280" text-anchor="middle">Per column (plot): when a crop is harvested, the system advises a crop from a different family. Example: after tomato, a legume such as mungbean or string beans.</text>
+<rect x="1388" y="64" width="196" height="22" rx="11" fill="#fef3c7" stroke="#b45309"/>
+<text x="1486" y="79" font-size="10.5" font-weight="700" fill="#92400e" text-anchor="middle">PROPOSED: not in the firmware yet</text>
+
+<!-- ===== Row A: the seasonal loop ===== -->
+<rect x="20" y="110" width="230" height="160" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.4"/>
+<text x="135" y="130" class="h c">ROTATION RULES (r)</text>
+<text x="30" y="150" class="s">• Never the same crop family in a</text>
+<text x="30" y="164" class="s">  plot two seasons in a row</text>
+<text x="30" y="182" class="s">• Wait 2–3 seasons before a family</text>
+<text x="30" y="196" class="s">  returns (tomato family: 3)</text>
+<text x="30" y="214" class="s">• After a heavy feeder, a legume</text>
+<text x="30" y="228" class="s">  (it puts nitrogen back)</text>
+<text x="30" y="246" class="s">• Order: fruiting → legume →</text>
+<text x="30" y="260" class="s">  leafy → root / bulb → fruiting</text>
+
+<line x1="250" y1="190" x2="272" y2="190" class="sig" marker-end="url(#a)"/>
+<text x="262" y="182" font-size="13" font-weight="700" fill="#111827" text-anchor="middle">+</text>
+<circle cx="290" cy="190" r="16" fill="#ffffff" stroke="#374151" stroke-width="1.5"/>
+<text x="290" y="196" font-size="15" fill="#111827" text-anchor="middle">Σ</text>
+<text x="300" y="226" font-size="15" font-weight="700" fill="#b91c1c">−</text>
+<line x1="306" y1="190" x2="328" y2="190" class="sig" marker-end="url(#a)"/>
+
+<rect x="330" y="110" width="270" height="160" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.4"/>
+<text x="465" y="130" class="h c">ROTATION ADVISOR (ESP32 #1)</text>
+<text x="465" y="144" class="m c">runs when a column is harvested</text>
+<text x="340" y="164" class="s">• Looks up the last crop's family</text>
+<text x="340" y="182" class="s">• Removes the same crop and every</text>
+<text x="340" y="196" class="s">  family still in its waiting time</text>
+<text x="340" y="214" class="s">• Ranks the rest: rotation order,</text>
+<text x="340" y="228" class="s">  soil N-P-K, crops with a preset</text>
+<text x="340" y="246" class="s">• Advises the top 2–3, with reasons</text>
+
+<line x1="600" y1="190" x2="638" y2="190" class="sig" marker-end="url(#a)"/>
+<text x="619" y="182" class="m c">advice</text>
+
+<rect x="640" y="110" width="250" height="160" rx="8" fill="#f9fafb" stroke="#4b5563" stroke-width="1.4"/>
+<text x="765" y="130" class="h c">ADVICE TO THE FARMER</text>
+<text x="650" y="150" class="s"><tspan font-weight="700">LCD:</tspan> ROTATE Col A, next: legume</text>
+<text x="650" y="168" class="s"><tspan font-weight="700">SMS:</tspan> Col A grew tomato. Plant</text>
+<text x="650" y="182" class="s">  mungbean or string beans next;</text>
+<text x="650" y="196" class="s">  avoid tomato, eggplant, pepper,</text>
+<text x="650" y="210" class="s">  potato for 3 seasons.</text>
+<text x="650" y="228" class="s"><tspan font-weight="700">Website:</tspan> the column's card shows</text>
+<text x="650" y="242" class="s">  the advice and the plot's history</text>
+
+<line x1="890" y1="190" x2="918" y2="190" class="sig" marker-end="url(#a)"/>
+
+<rect x="920" y="110" width="200" height="160" rx="8" fill="#fef9c3" stroke="#a16207" stroke-width="1.4"/>
+<text x="1020" y="130" class="h c">FARMER</text>
+<text x="1020" y="144" class="m c">human in the loop: decides</text>
+<text x="930" y="164" class="s">• Plants the advised crop, or</text>
+<text x="930" y="182" class="s">• Picks another: the system</text>
+<text x="930" y="196" class="s">  warns, asks to confirm, and</text>
+<text x="930" y="210" class="s">  records the choice</text>
+<text x="930" y="228" class="s">• Marks the harvest at the end</text>
+<text x="930" y="242" class="s">  of the season</text>
+
+<line x1="1120" y1="190" x2="1168" y2="190" class="sig" marker-end="url(#a)"/>
+<text x="1144" y="182" class="m c">plants</text>
+
+<rect x="1170" y="110" width="230" height="160" rx="8" fill="#ecfccb" stroke="#4d7c0f" stroke-width="1.4"/>
+<text x="1285" y="130" class="h c">PLOT = COLUMN A / B / C</text>
+<text x="1285" y="152" class="s c">soil + this season's crop</text>
+<text x="1285" y="172" class="s c">watered and fed by the</text>
+<text x="1285" y="186" class="s c">system's loops L1–L6</text>
+<text x="1285" y="206" class="s c">one season ≈ 2–4 months</text>
+<text x="1285" y="230" class="m c">(feedback_block_diagram.svg)</text>
+<text x="1285" y="96" class="r c">d: pests, soil-borne disease (wilt, nematodes), weather</text>
+<line x1="1285" y1="99" x2="1285" y2="108" stroke="#b91c1c" stroke-width="1.5" marker-end="url(#af)"/>
+
+<!-- plot output -->
+<polyline points="1400,190 1470,190 1470,428" stroke="#b91c1c" stroke-width="2" fill="none" marker-end="url(#af)"/>
+<text x="1478" y="250" class="rb">y: what grew,</text>
+<text x="1478" y="264" class="rb">harvest date,</text>
+<text x="1478" y="278" class="rb">soil N-P-K</text>
+
+<!-- ===== Row B: setting the crop on the rig ===== -->
+<line x1="1020" y1="270" x2="1020" y2="298" class="sig" marker-end="url(#a)"/>
+<rect x="920" y="300" width="200" height="70" rx="8" fill="#ffffff" stroke="#a16207"/>
+<text x="1020" y="318" class="hs c">Set the crop on the rig</text>
+<text x="1020" y="334" class="m c">LCD, SMS SET,COL_A,PRESET,…</text>
+<text x="1020" y="348" class="m c">or the website (plant name too)</text>
+<line x1="1120" y1="335" x2="1168" y2="335" class="sig" marker-end="url(#a)"/>
+<rect x="1170" y="300" width="290" height="70" rx="8" fill="#dcfce7" stroke="#15803d"/>
+<text x="1315" y="318" class="hs c">Column preset (N-P-K targets) + name</text>
+<text x="1315" y="334" class="m c">become the setpoints of the irrigation and</text>
+<text x="1315" y="348" class="m c">fertigation loops for the whole season</text>
+<line x1="1285" y1="300" x2="1285" y2="272" class="sig" marker-end="url(#a)"/>
+<line x1="1020" y1="370" x2="1020" y2="428" class="sig" stroke-dasharray="3 3" marker-end="url(#a)"/>
+<text x="1026" y="402" class="m">recorded</text>
+
+<!-- farmer marks the harvest -->
+<polyline points="935,270 935,384 800,384 800,428" class="sig" marker-end="url(#a)"/>
+<text x="806" y="410" class="m">marks the harvest</text>
+
+<!-- ===== Row C: feedback ===== -->
+<rect x="620" y="430" width="300" height="80" rx="8" fill="#fef2f2" stroke="#b91c1c"/>
+<text x="770" y="450" class="hs c">Harvest / season-end mark</text>
+<text x="770" y="467" class="m c">LCD row, SMS HARVEST,COL_A (new), or website</text>
+<text x="770" y="482" class="m c">starts the advisor for that column</text>
+<rect x="960" y="430" width="300" height="80" rx="8" fill="#fef2f2" stroke="#b91c1c"/>
+<text x="1110" y="450" class="hs c">Crop history per column (ESP32 #1 NVS)</text>
+<text x="1110" y="467" class="m c">last 3 crops: name, family, planted, harvested</text>
+<text x="1110" y="482" class="m c">a few bytes per column; shown on the website</text>
+<rect x="1300" y="430" width="280" height="80" rx="8" fill="#fef2f2" stroke="#b91c1c"/>
+<text x="1440" y="450" class="hs c">Soil N-P-K after the harvest</text>
+<text x="1440" y="467" class="m c">NPK probe (Nano, RS485), as in loop L1</text>
+<text x="1440" y="482" class="m c">low nitrogen → a legume first</text>
+
+<polyline points="1440,510 1440,545 290,545 290,208" class="fb" marker-end="url(#af)"/>
+<line x1="1110" y1="510" x2="1110" y2="545" class="fb"/>
+<line x1="770" y1="510" x2="770" y2="545" class="fb"/>
+<circle cx="1110" cy="545" r="3" fill="#b91c1c"/><circle cx="770" cy="545" r="3" fill="#b91c1c"/>
+<text x="300" y="538" class="rb">feedback: the plot's last crops, its soil N-P-K, the harvest mark (one turn per season)</text>
+
+<!-- ===== Row D: inside the advisor ===== -->
+<text x="20" y="588" class="h">INSIDE THE ADVISOR — each time a column is harvested</text>
+<rect x="20" y="600" width="235" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="30" y="620" class="hs">1  Trigger</text>
+<text x="30" y="640" class="s">The farmer marks the harvest</text>
+<text x="30" y="654" class="s">(or changes the column's plant).</text>
+<text x="30" y="672" class="s">Example: Column A, tomato.</text>
+<rect x="283" y="600" width="235" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="293" y="620" class="hs">2  Look up the family</text>
+<text x="293" y="640" class="s">Crop table, constant data in</text>
+<text x="293" y="654" class="s">flash (no RAM used).</text>
+<text x="293" y="672" class="s">Tomato → Solanaceae, a heavy</text>
+<text x="293" y="686" class="s">feeder.</text>
+<rect x="546" y="600" width="235" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="556" y="620" class="hs">3  Exclude</text>
+<text x="556" y="640" class="s">The same crop, and every family</text>
+<text x="556" y="654" class="s">still in its waiting time:</text>
+<text x="556" y="672" class="s">tomato, eggplant, pepper,</text>
+<text x="556" y="686" class="s">potato (3 seasons).</text>
+<rect x="809" y="600" width="235" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="819" y="620" class="hs">4  Rank what is left</text>
+<text x="819" y="640" class="s">a. the rotation order (legume next)</text>
+<text x="819" y="654" class="s">b. soil N-P-K (low N → legume)</text>
+<text x="819" y="668" class="s">c. crops that have a preset first</text>
+<text x="819" y="686" class="s">→ mungbean, string beans</text>
+<rect x="1072" y="600" width="235" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="1082" y="620" class="hs">5  Advise</text>
+<text x="1082" y="640" class="s">Top 2–3 with the reason, and the</text>
+<text x="1082" y="654" class="s">season the excluded family may</text>
+<text x="1082" y="668" class="s">return. On the LCD, by SMS and</text>
+<text x="1082" y="682" class="s">on the website.</text>
+<rect x="1335" y="600" width="245" height="112" rx="8" fill="#f0fdf4" stroke="#15803d"/>
+<text x="1345" y="620" class="hs">6  Confirm and record</text>
+<text x="1345" y="640" class="s">The farmer's choice sets the preset</text>
+<text x="1345" y="654" class="s">and name, and goes in the history.</text>
+<text x="1345" y="672" class="s">A family still waiting: a warning,</text>
+<text x="1345" y="686" class="s">never a block.</text>
+<line x1="255" y1="656" x2="281" y2="656" class="sig" marker-end="url(#a)"/>
+<line x1="518" y1="656" x2="544" y2="656" class="sig" marker-end="url(#a)"/>
+<line x1="781" y1="656" x2="807" y2="656" class="sig" marker-end="url(#a)"/>
+<line x1="1044" y1="656" x2="1070" y2="656" class="sig" marker-end="url(#a)"/>
+<line x1="1307" y1="656" x2="1333" y2="656" class="sig" marker-end="url(#a)"/>
+
+<!-- ===== Row E left: example ===== -->
+<rect x="20" y="735" width="760" height="250" rx="8" fill="#fafafa" stroke="#9ca3af"/>
+<text x="34" y="757" class="h">EXAMPLE — tomato in Column A, season by season</text>
+<rect x="36" y="775" width="136" height="120" rx="8" fill="#fee2e2" stroke="#b91c1c"/>
+<text x="104" y="795" class="m c">Season 1</text>
+<text x="104" y="822" class="hs c">TOMATO</text>
+<text x="104" y="842" class="s c">Solanaceae</text>
+<text x="104" y="860" class="m c">fruiting, heavy feeder</text>
+<text x="104" y="878" class="m c">uses much N and K</text>
+<rect x="182" y="775" width="136" height="120" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
+<text x="250" y="795" class="m c" font-weight="700">Season 2: ADVISED</text>
+<text x="250" y="816" class="hs c">MUNGBEAN or</text>
+<text x="250" y="831" class="hs c">STRING BEANS</text>
+<text x="250" y="851" class="s c">legume</text>
+<text x="250" y="869" class="m c">puts nitrogen back,</text>
+<text x="250" y="882" class="m c">breaks the disease cycle</text>
+<rect x="328" y="775" width="136" height="120" rx="8" fill="#ecfccb" stroke="#4d7c0f"/>
+<text x="396" y="795" class="m c">Season 3</text>
+<text x="396" y="816" class="hs c">PECHAY or</text>
+<text x="396" y="831" class="hs c">CABBAGE</text>
+<text x="396" y="851" class="s c">leafy (Brassicaceae)</text>
+<text x="396" y="869" class="m c">uses the nitrogen</text>
+<text x="396" y="882" class="m c">the legume left</text>
+<rect x="474" y="775" width="136" height="120" rx="8" fill="#fef9c3" stroke="#a16207"/>
+<text x="542" y="795" class="m c">Season 4</text>
+<text x="542" y="816" class="hs c">ONION or</text>
+<text x="542" y="831" class="hs c">CARROT</text>
+<text x="542" y="851" class="s c">root / bulb</text>
+<text x="542" y="869" class="m c">light feeder,</text>
+<text x="542" y="882" class="m c">deeper roots</text>
+<rect x="620" y="775" width="146" height="120" rx="8" fill="#ffffff" stroke="#b91c1c" stroke-dasharray="5 3"/>
+<text x="693" y="795" class="m c">Season 5</text>
+<text x="693" y="822" class="hs c">TOMATO family</text>
+<text x="693" y="842" class="s c">allowed again</text>
+<text x="693" y="860" class="m c">(3 seasons waited)</text>
+<line x1="172" y1="835" x2="180" y2="835" class="sig" marker-end="url(#a)"/>
+<line x1="318" y1="835" x2="326" y2="835" class="sig" marker-end="url(#a)"/>
+<line x1="464" y1="835" x2="472" y2="835" class="sig" marker-end="url(#a)"/>
+<line x1="610" y1="835" x2="618" y2="835" class="sig" marker-end="url(#a)"/>
+<text x="34" y="918" class="s"><tspan font-weight="700">Blocked in Column A</tspan> after tomato until season 5: tomato, eggplant (talong), pepper / chili (sili), potato.</text>
+<text x="34" y="936" class="s"><tspan font-weight="700">Why:</tspan> the tomato family shares soil-borne diseases and pests (bacterial wilt, Fusarium wilt, root-knot</text>
+<text x="34" y="950" class="s">nematodes) that build up when it returns too soon. A legume after a heavy feeder restores nitrogen.</text>
+<text x="34" y="970" class="g">Columns B and C keep their own history: each plot rotates on its own.</text>
+
+<!-- ===== Row E right: crop family table ===== -->
+<rect x="800" y="735" width="780" height="250" rx="8" fill="#fafafa" stroke="#9ca3af"/>
+<text x="814" y="757" class="h">CROP FAMILIES — the advisor's table</text>
+<text x="1566" y="757" class="r" text-anchor="end">[CONFIRM with the local agriculturist]</text>
+<rect x="808" y="766" width="764" height="22" fill="#e5e7eb"/>
+<text x="814" y="781" class="hs">Family</text>
+<text x="1000" y="781" class="hs">Crops (local names)</text>
+<text x="1316" y="781" class="hs">Role</text>
+<text x="1466" y="781" class="hs">Wait to return</text>
+<text x="814" y="806" class="s">Solanaceae (tomato family)</text>
+<text x="1000" y="806" class="s">tomato, eggplant (talong), pepper / chili (sili), potato</text>
+<text x="1316" y="806" class="s">fruiting, heavy feeder</text>
+<text x="1466" y="806" class="s">3 seasons</text>
+<text x="814" y="830" class="s">Cucurbitaceae (gourds)</text>
+<text x="1000" y="830" class="s">cucumber, squash (kalabasa), bitter gourd (ampalaya)</text>
+<text x="1316" y="830" class="s">fruiting, heavy feeder</text>
+<text x="1466" y="830" class="s">2 seasons</text>
+<text x="814" y="854" class="s">Fabaceae (legumes)</text>
+<text x="1000" y="854" class="s">mungbean (monggo), string beans (sitaw), peanut</text>
+<text x="1316" y="854" class="s">puts nitrogen back</text>
+<text x="1466" y="854" class="s">2 seasons</text>
+<text x="814" y="878" class="s">Brassicaceae (cabbages)</text>
+<text x="1000" y="878" class="s">pechay, cabbage, mustard (mustasa), radish</text>
+<text x="1316" y="878" class="s">leafy, uses much N</text>
+<text x="1466" y="878" class="s">2 seasons</text>
+<text x="814" y="902" class="s">Other leafy</text>
+<text x="1000" y="902" class="s">lettuce, amaranth (kulitis), kangkong</text>
+<text x="1316" y="902" class="s">leafy</text>
+<text x="1466" y="902" class="s">1–2 seasons</text>
+<text x="814" y="926" class="s">Alliums and roots</text>
+<text x="1000" y="926" class="s">onion, garlic, carrot</text>
+<text x="1316" y="926" class="s">root / bulb, light feeder</text>
+<text x="1466" y="926" class="s">2 seasons</text>
+<line x1="808" y1="814" x2="1572" y2="814" stroke="#e5e7eb"/>
+<line x1="808" y1="838" x2="1572" y2="838" stroke="#e5e7eb"/>
+<line x1="808" y1="862" x2="1572" y2="862" stroke="#e5e7eb"/>
+<line x1="808" y1="886" x2="1572" y2="886" stroke="#e5e7eb"/>
+<line x1="808" y1="910" x2="1572" y2="910" stroke="#e5e7eb"/>
+<text x="814" y="952" class="g">Presets on the rig today: PECHAY and TOMATO_S1–S3 only. Every crop the advisor can suggest needs its own N-P-K preset</text>
+<text x="814" y="966" class="g">(targets from the soil lab) before the system can fertigate it; until then it is watered, and fertigated by hand.</text>
+
+<!-- ===== Row F: what the farmer sees, and the fit ===== -->
+<rect x="20" y="1005" width="560" height="170" rx="8" fill="#fafafa" stroke="#9ca3af"/>
+<text x="34" y="1027" class="h">WHAT THE FARMER SEES (example)</text>
+<rect x="34" y="1040" width="230" height="96" rx="6" fill="#1f2937" stroke="#111827"/>
+<rect x="42" y="1048" width="214" height="80" rx="3" fill="#3f6212"/>
+<text x="50" y="1066" class="lcd" xml:space="preserve">ROTATE Col A</text>
+<text x="50" y="1084" class="lcd" xml:space="preserve">Was: Tomato</text>
+<text x="50" y="1102" class="lcd" xml:space="preserve">Next: Mungbean/Beans</text>
+<text x="50" y="1120" class="lcd" xml:space="preserve">Avoid: tomato family</text>
+<text x="149" y="1154" class="g c">LCD, 20 × 4</text>
+<rect x="290" y="1040" width="276" height="96" rx="12" fill="#e0f2fe" stroke="#0369a1"/>
+<text x="302" y="1058" class="s">NOTICE: Col A grew tomato.</text>
+<text x="302" y="1074" class="s">Plant a legume next: mungbean or</text>
+<text x="302" y="1090" class="s">string beans. Avoid tomato, eggplant,</text>
+<text x="302" y="1106" class="s">pepper and potato in Col A for</text>
+<text x="302" y="1122" class="s">3 seasons. Reply PLANT,COL_A,&lt;crop&gt;</text>
+<text x="428" y="1154" class="g c">SMS</text>
+
+<rect x="600" y="1005" width="980" height="170" rx="8" fill="#fffbeb" stroke="#b45309"/>
+<text x="614" y="1027" class="h">HOW IT FITS THE SYSTEM (a proposal: nothing is built yet)</text>
+<text x="614" y="1050" class="s">• <tspan font-weight="700">The slowest loop:</tspan> one turn per season, around the irrigation and fertigation loops L1–L6. Its output is their setpoint: the column's preset.</text>
+<text x="614" y="1070" class="s">• <tspan font-weight="700">Runs on ESP32 #1:</tspan> the crop table is constant data in flash (no RAM, no heap); the history is a few bytes per column in NVS.</text>
+<text x="614" y="1090" class="s">• <tspan font-weight="700">Works without the internet:</tspan> the LCD and SMS show the advice; the website shows it from ESP32 #1's report.</text>
+<text x="614" y="1110" class="s">• <tspan font-weight="700">The farmer always decides:</tspan> the advice never blocks a planting; a family still waiting only gives a warning.</text>
+<text x="614" y="1130" class="s">• <tspan font-weight="700">To build:</tspan> the crop table, the history in NVS, a Harvest action (LCD row, SMS HARVEST / PLANT, website button),</text>
+<text x="614" y="1146" class="s">  and N-P-K presets for the crops it can advise. The rotation gaps and families are to be confirmed with the agriculturist.</text>
+</svg>

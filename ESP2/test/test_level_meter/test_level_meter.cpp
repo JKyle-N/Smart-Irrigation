@@ -204,6 +204,28 @@ void test_empty_window_closes_outside_the_zone(void) {
   TEST_ASSERT_FALSE(ewTick(w, false, 5.0f, 5000, 10000, 0.3f));     // back above the zone: closed
   TEST_ASSERT_FALSE(ewTick(w, true, 5.0f, 12000, 10000, 0.3f));     // reopens from here, not judged yet
 }
+/* ---- the run time ends inside a window (3 Dec 2026, reservoir probe) ---- */
+void test_empty_at_end_a_short_dry_fill_is_empty(void) {
+  EmptyWin w; ewReset(w);
+  ewTick(w, true, 2.84f, 1000, 10000, 0.3f);                          // opens ~1 s after the pump came on
+  TEST_ASSERT_FALSE(ewTick(w, true, 2.84f, 10600, 10000, 0.3f));     // 9.6 s: the full window not reached yet
+  TEST_ASSERT_TRUE (ewEmptyAtEnd(w, true, 2.84f, 10600, 5000, 0.3f)); // ...but the run time is up and nothing came
+}
+void test_empty_at_end_a_short_working_fill_is_not(void) {
+  EmptyWin w; ewReset(w);
+  ewTick(w, true, 1.88f, 1000, 10000, 0.3f);
+  // A working transfer pump: ~0.2 L/s less the 0.47 L the line takes first -- about +1.2 L by 10.6 s.
+  TEST_ASSERT_FALSE(ewEmptyAtEnd(w, true, 3.10f, 10600, 5000, 0.3f));
+  TEST_ASSERT_FALSE(ewEmptyAtEnd(w, true, 2.25f, 6000, 5000, 0.3f));   // even at 5 s: +0.37 L clears it
+}
+void test_empty_at_end_needs_enough_window_and_the_zone(void) {
+  EmptyWin w; ewReset(w);
+  TEST_ASSERT_FALSE(ewEmptyAtEnd(w, true, 2.0f, 9000, 5000, 0.3f));   // no window open: no verdict
+  ewTick(w, true, 2.0f, 1000, 10000, 0.3f);
+  TEST_ASSERT_FALSE(ewEmptyAtEnd(w, true, 2.0f, 5999, 5000, 0.3f));   // under 5 s seen: the settle decides, as before
+  TEST_ASSERT_FALSE(ewEmptyAtEnd(w, false, 2.0f, 9000, 5000, 0.3f));  // the reservoir reads above its zone: no verdict
+  TEST_ASSERT_TRUE (ewEmptyAtEnd(w, true, 2.0f, 6000, 5000, 0.3f));   // exactly 5 s, nothing came: empty
+}
 
 /* ---- calibrated pump rate x run time (2026-11-17) ------------------------------------------------------ */
 void test_rate_agreeing_pulls_by_the_weight(void) {
@@ -355,6 +377,9 @@ int main(int, char **) {
   RUN_TEST(test_verdict_booster);
   RUN_TEST(test_empty_window_rises_then_stops);
   RUN_TEST(test_empty_window_closes_outside_the_zone);
+  RUN_TEST(test_empty_at_end_a_short_dry_fill_is_empty);
+  RUN_TEST(test_empty_at_end_a_short_working_fill_is_not);
+  RUN_TEST(test_empty_at_end_needs_enough_window_and_the_zone);
   RUN_TEST(test_rate_agreeing_pulls_by_the_weight);
   RUN_TEST(test_rate_far_off_is_ignored_and_flagged);
   RUN_TEST(test_rate_pull_never_jumps_and_is_bounded);

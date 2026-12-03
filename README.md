@@ -114,7 +114,8 @@ flasher app or a web flasher). No compiler needed on the device.
 
 **ESP32 #1:** Nano link EspSoftwareSerial GPIO16/17 · ESP2 link HW UART1 GPIO25/33 ·
 A7670C HW UART2 GPIO27/26 · I2C GPIO21/22 (LCD 0x27, secondary-battery INA226 0x40, ADS1115 0x48, DS3231 0x68; behind an ISO1540: solar INA226 0x41, main-battery INA226 0x44, supported but not fitted on the rig) ·
-microSD SPI GPIO23/19/18/5 · buttons GPIO0/12/13/15/2 · ESP2 power relay GPIO4.
+microSD SPI GPIO23/19/18/5 · buttons GPIO0/12/13/15/2 · actuator-bank relay GPIO4 (PCF8575 + relay board; OFF at idle) ·
+ESP32 #2 EN GPIO14 (through a 2N2222) · Nano RESET GPIO32 (through a 2N2222).
 
 **ESP32 #2:** ESP1 link HW UART2 GPIO16/17 · PZEM-004T HW UART1 GPIO13/14 ·
 PCF8575 actuator expander I2C GPIO21/22 (0x20) · dosing flow meters Nut A/B/C GPIO23/19/18 (Nut D 27, pH up 4,
@@ -166,22 +167,40 @@ and `Commissioning_Flash_Plan.md` stages the testing.
 
 ## Status
 
-**web v.4 "pure ultrasonic", 18 Nov 2026.** All three controllers compile cleanly (PlatformIO `esp32dev` /
-`nanoatmega328`), and the host tests run in GitHub Actions on every push (`pio test -e native` on ESP1 and ESP2).
+**web v.4 "pure ultrasonic", evening of 3 Dec 2026.** All three controllers compile cleanly (PlatformIO `esp32dev` /
+`nanoatmega328`), and the host tests run in GitHub Actions on every push (`pio test -e native` on ESP1 and ESP2;
+303 and 86 tests on 3 Dec).
 
-**On the rig:** ESP32 #1 runs `web v.4 (2026-11-18h)` and ESP32 #2 the two-step fill, both flashed on the evening of
-18 Nov. The Nano runs its 17 Nov build. The first forced run with the two-step fill (A+B, 5.0 L) delivered 5.92 L;
-single-run fills earlier that day had come in 27 % short to 53 % over.
+**On the rig since 3 Dec 2026 (flashed over USB by the owner):** ESP32 #1 `web v.4 (2026-12-03c …)` and ESP32 #2 to
+match. Since 2 Dec: a link to the website rebuilt for a weak Wi-Fi (TLS buffer pool, a report every 10 s while the
+website is open, one request for the small reads), a 06:00–08:00 default watering time for every zone, water learning,
+an SD-card calibration backup, an afternoon rain hold, three Firebase device accounts, and over-the-air updates of
+ESP32 #1 through the Realtime Database (two app slots; no rollback). New on 3 Dec:
+- **GPIO4 feeds only the actuator bank** (PCF8575 + relay board) and is **OFF at idle**; a `BANK,ON` → `BANK,UP`
+  handshake gates every relay command. **ESP32 #2 is on permanent power and is never power-cycled**: ESP32 #1 resets
+  it through its EN pin (GPIO14). ESP32 #1 and #2 must be flashed together. Wiring: `ESP1/WIRING_CHANGES_2026-12-03.txt`.
+- **The reservoir probe:** a low reservoir reading (condensation on the ultrasonic head) no longer refuses a run; the
+  pump tries, and the mixing tank's rise decides whether the reservoir is really empty. A fertigation whose fill ran
+  dry skips the dose.
+- **Over the air, first tests on the rig:** the rig correctly refuses its own version and an unpublished one; a real
+  update stopped at its 20-minute limit on the weak Wi-Fi, leaving the rig untouched (reference §29.15.20).
+
+The database rules with `/firmware` and `deviceUids` are deployed (3 Dec). The website release `2026-12-03.1` in
+`Website/` is not deployed yet. The Nano runs its 17 Nov build. What to check after flashing: `ESP1/AFTER_FLASHING.txt`.
 
 **Where to read more:** the reference
 [`Smart_Irrigation_System_Reference_FINAL.md`](Smart_Irrigation_System_Reference_FINAL.md):
 - §5.0 explains the whole system in brief;
+- **§29.15 lists every change from 20 Nov to 3 Dec 2026**;
 - §19.4.9.28–34 and §29.12 cover the 18 Nov changes;
 - §20.5 covers the inverter noise.
 
+`ESP1/PLAN_B_README.md` is the change log of ESP32 #1, newest first. The website itself is described in
+[`Website_Reference_FINAL.md`](Website_Reference_FINAL.md).
+
 **Most important open items:**
 - ESP32 #1 restarts when its supply dips: give it and the A7670C a 2 A supply and a large capacitor at the modem.
-- The Wi-Fi at ESP32 #1 is weak (about −80 to −90 dBm).
+- The Wi-Fi at ESP32 #1 is weak (about −74 to −90 dBm): it is also what stops an over-the-air update finishing.
 
 This is active thesis work; values marked for commissioning are not yet final.
 

@@ -64,6 +64,9 @@
  *         DEGRADED,<chan> (channel disabled, sequence continues ->
  *         ESP1 Major, no shutdown); BUSY,ACTIVE/TEST/HELD; INVALID,<reason>;
  *         PCF_FAIL,I2C (relay bus dead -> ESP1 Major) + PCF_OK (recovered);
+ *         BANK,UP (the actuator bank has power and the relay board is set all-OFF) / BANK,FAIL
+ *         (power came on but the PCF8575 never answered); BUSY,BANK_OFF (an actuating command
+ *         arrived while the bank has no power -- ESP1 sends BANK,ON first; 3 Dec 2026)
  *         SENSOR_FAIL,EC / SENSOR_FAIL,PH (probe railed/disconnected -> ESP1 Major,
  *         distinct from EC_FAIL/PH_FAIL = out-of-window); STATUS,ESP2,OK; READY,ESP2;
  *         DONE,EXERCISE,<pump>; ACK,RESUME,<mode> (not DONE -- resumeWork() only ever sends ACK)
@@ -100,7 +103,10 @@
                  the stage is measured on from the level now -- the wrong pump's water neither counts against it
                  nor goes uncounted);
  *         INFO,MIX_LOW_STOP,<MAIN|FLUSH>|mix=..%|delivered=..|left=.. (the 5 % / 10 s delivery low stop: done);
- *         RES_EMPTY,TRANSFER|..|by=<STALL|RES_EMPTY_WINDOW> (the reservoir ran dry: the fill ends, run goes on);
+ *         RES_EMPTY,TRANSFER|..|by=<STALL|RES_EMPTY_WINDOW|RES_EMPTY_WINDOW_END> (the reservoir ran dry: the fill
+ *                 ends, run goes on; _END = the run time ran out inside a window that had seen >= 5 s and no rise);
+ *         INFO,DOSE_SKIPPED|by=RES_EMPTY|tank=<L> (3 Dec 2026: a fertigation's MAIN fill ran dry, so no dose, mix,
+ *                 EC/pH or flush -- the water that came in is delivered unfertilised; ESP1 does not count it as fed);
  *         LEVEL_HIGH,MIX|pct=..|metered=..|target=..  (overflow limit reached: fill stopped early, the
  *                 run carries on); DEGRADED,LEVEL_BLIND (draining with no level reading: the rest of the
  *                 drain runs on a timer, the water total is marked EST); LEVEL_FEED,<ON|OFF> (lease: please
@@ -445,6 +451,9 @@ const float         FILL_RES_WEIGHT    = 0.75f;
 // mixing tank alone (INFO,FILL_MIX_ONLY).
 const unsigned long RES_EMPTY_WIN_MS   = 10000;  // user: the 10 s countdown                            [CONFIRM]
 const float         RES_EMPTY_RISE_L   = 0.3f;   // less than this across a window = nothing came in   [MEASURE]
+// 3 Dec 2026 (reservoir probe): the run time ending inside a window is judged on the part seen, if at least this much
+// of it (ewEmptyAtEnd). A working transfer pump gives ~1 L in 5 s; under 5 s, the settle and top-up decide as before.
+const unsigned long RES_EMPTY_END_MIN_MS = 5000;  //                                                      [CONFIRM]
 // DELIVERY LOW STOP (2026-11-16 user rule): SOURCE_LOW_COUNT mixing-tank readings in a row under MIX_LOW_STOP_PCT
 // start a MIX_LOW_STOP_MS countdown (the same number at/over it cancel it). When it runs out the booster stops and
 // the delivery is COMPLETE (INFO,MIX_LOW_STOP), even with that little mixture left in the tank. The level it stopped
@@ -615,7 +624,19 @@ const unsigned long PUMP_EX_RUN_MIN_MS = 1000, PUMP_EX_RUN_MAX_MS = 10000;  // c
 
 /* ---- Misc ---------------------------------------------------------------- */
 const unsigned long HEARTBEAT_MS    = 5000;
-const unsigned long IDLE_RESET_MS   = 1800000;  // 30 min continuously idle -> self-reboot (self-heal)
+// IDLE SELF-HEAL WINDOW. Was 30 min, raised to 24 h on 2 Dec 2026 -- a REQUIRED change, not a tuning choice.
+// ESP1 used to cut ESP2's power whenever the rig was idle (spec sec.18.8), so ESP2 could never accumulate
+// 30 minutes of continuous idle and this reboot was a rare safety net. From 2 Dec 2026 ESP1 keeps ESP2
+// powered permanently (since 3 Dec 2026 on its own supply; ESP1's GPIO4 now feeds only the actuator bank), which makes "idle for 30 minutes" the NORMAL state of the rig: at
+// 30 min this would have rebooted ESP2 roughly 48 times a day, forever, each time logging INFO,IDLE_RESET
+// plus a READY, re-sending the boot reports and blipping P0/P17.
+// The self-heal is still worth having -- ESP2 recovering itself without ESP1's help -- so it is kept, at a
+// cadence that is hygiene rather than churn. The acute case it was written for ("ESP1 wrongly believes ESP2
+// is silent") is now handled directly and far faster by ESP1 pulsing ESP2's EN pin, rung 2 of its recovery
+// ladder. Note ESP2 cannot tell a wedged link from a quiet rig: it has no record of when ESP1 last spoke,
+// and ESP1 discards its STATUS heartbeat without replying, so a smarter gate would need new machinery on
+// both sides. Length, not cleverness, is the right fix here.
+const unsigned long IDLE_RESET_MS   = 86400000UL;  // 24 h continuously idle -> self-reboot (self-heal)
 #define WDT_TIMEOUT_S 8
 
 /* ---- Calibration Mode support (companion spec §A) ------------------------ *
@@ -664,6 +685,25 @@ uint8_t  pcfFailCount = 0;            // consecutive write/probe failures
 bool     pcfFaultReported = false;    // PCF_FAIL currently asserted to ESP1
 unsigned long lastPcfProbeMs = 0;
 unsigned long lastPcfReportMs = 0;
+
+/* ---- ACTUATOR BANK POWER (3 Dec 2026) ------------------------------------ *
+ * ESP2 is on PERMANENT power. ESP1's GPIO4 relay feeds only the actuator bank -- the PCF8575 and the
+ * relay board -- and the owner's rule is that it is OFF whenever the rig is idle and ON only while ESP1
+ * is using the bank (a run, an exercise, Testing, Calibration, a backup-battery hold, ...). ESP1 says
+ * which with BANK,ON / BANK,OFF. While the bank is off the PCF8575 has no supply, so an unanswered probe
+ * is the expected state and NOT a PCF_FAIL. After BANK,ON this side waits for the chip to answer, writes
+ * the all-OFF word, and replies BANK,UP; ESP1 sends nothing that moves a relay before that, and anything
+ * that would is refused here as BUSY,BANK_OFF. A freshly powered PCF8575 comes up with every pin HIGH,
+ * which on this active-LOW board is already all-OFF with P17 de-energized: power-up itself is safe.
+ * ESP2 itself is never power-cycled any more; a frozen ESP2 is cured by ESP1 pulsing its EN pin.     */
+bool          bankOn       = false;   // ESP1 says the bank has power (BANK,ON); false at boot until told
+bool          bankUpSent   = false;   // the chip answered and was set all-OFF since power came on
+unsigned long bankOnMs     = 0;       // when BANK,ON arrived (bring-up budget)
+unsigned long bankProbeMs  = 0;       // last bring-up probe
+const unsigned long BANK_SETTLE_MS    = 100;    // let the supply and the chip settle before the first probe
+const unsigned long BANK_PROBE_MS     = 50;     // bring-up probe spacing
+const unsigned long BANK_UP_BUDGET_MS = 3000;   // no answer by then -> BANK,FAIL + PCF_FAIL
+static inline bool bankReady() { return bankOn && bankUpSent && !pcfFaultReported; }
 
 /* ---- Manual TEST mode (dead-man, spec sec.18.10.8) ----------------------- *
  * ESP1 streams TEST,HOLD,<bit> while the operator holds ENTER. ESP2 keeps the
@@ -805,6 +845,15 @@ float   woWaterL = 0.0f;        // metered water delivered to the column this wo
 // ESTIMATE from the pump rate rather than a metered figure. DONE then carries an ,EST tag --
 // otherwise the thesis dataset cannot tell a measured litre from a computed one.
 bool    woEstimated = false;
+// DOSE SKIP ON A DRY FILL (3 Dec 2026, the owner chose it). This work order's MAIN fill ended RES_EMPTY: the reservoir
+// gave out, so the mixing tank holds less water than the batch was planned for. A fertigation work order then skips
+// DOSE / MIX / EC-pH (and the flush, which would only find the same empty reservoir) and delivers the water that came
+// in, unfertilised -- the full nutrient dose into that little water would be a strong mix onto the plants. ESP1 is told
+// (INFO,DOSE_SKIPPED) so it does not count the column as fed today, and a later run can still feed it. Why it matters
+// more now: ESP1 no longer refuses a run on a low reservoir reading (condensation on the ultrasonic head reads the tank
+// empty), it starts the run and lets the RES_EMPTY window below find out -- so a fill that runs dry from its first
+// window is now an ordinary event, not a rare mid-run one.
+bool    woFillDry = false;
 
 /* ---- Mixing-tank volume + fault hold (sec.19.4.8) ------------------------- *
  * mixTankL is the liters currently in the mixing tank. web v.4: it is MEASURED by the
@@ -978,6 +1027,9 @@ float litersSoFar(float k);
 int  flowPinForBit(int bit);   // TEST pulse: which meter watches a relay (-1 = none)
 void pollEsp1();
 void dispatch(const String &payload);
+void stopAllCmd();
+void bankTick();
+void bankPowerLost();
 void startWorkOrder();
 void runSequence();
 void stageBegin(int pumpBit, bool isAC, int flowPin, float k, float targetL);
@@ -1020,7 +1072,7 @@ void setup() {
   delay(50);
   Serial.println(F("\n=== ESP32 #2 Actuator Controller boot ==="));
 
-  // HARD RESET ON EVERY POWER-ON (user req): a relay power-up can leave the ESP32 in a marginal
+  // HARD RESET ON EVERY POWER-ON (user req): a power-up (the rig's, or the old relay one) can leave the ESP32 in a marginal
   // power-on-reset state (the "silent until a manual EN press" boot). So on a genuine power-on we let
   // VCC settle briefly then do ONE clean software reset -- this mimics pressing EN after the rails are
   // stable and gives a reliable boot. The forced reset reports ESP_RST_SW, so the 2nd boot skips this
@@ -1043,7 +1095,7 @@ void setup() {
   }
 
   // WDT FIRST: arm the 8 s panic-reboot before touching any peripheral, so a stalled cold-boot init
-  // (PCF8575/PZEM not yet ready when the GPIO4 relay applies power) auto-recovers instead of hanging
+  // (PCF8575/PZEM not ready yet -- the PCF8575 has no supply at all while the actuator bank is off) auto-recovers instead of hanging
   // silent until a manual EN reset (sec.18.9 / boot-hang fix).
   wdtSetup();
 
@@ -1107,9 +1159,10 @@ void loop() {
   acPumpTick();                // AC pump selection: inverter off -> AC dead -> servo -> inverter on
   levelAuxTick();              // overflow stop for the non-work-order transfer runs (exercise/prime/test)
   levelFeedTick();             // LEVEL_FEED lease: ESP1 keeps relaying the tank levels while we need them
-  pcfHealth();                 // PCF8575 bus watchdog -> PCF_FAIL / PCF_OK
+  bankTick();                  // actuator bank bring-up after BANK,ON -> BANK,UP / BANK,FAIL
+  pcfHealth();                 // PCF8575 bus watchdog -> PCF_FAIL / PCF_OK (only while the bank is up)
   heartbeat();
-  idleResetTick();             // self-heal: reboot after prolonged idle (30 min)
+  idleResetTick();             // self-heal: reboot after prolonged idle (24 h)
   if (exRunOffAt != 0) exerciseTick();   // non-blocking preventive exercise (commanded by ESP1)
 }
 
@@ -1968,7 +2021,41 @@ bool pcfPresent() {
   Wire.beginTransmission(PCF_ADDR);
   return (Wire.endTransmission() == 0);
 }
+// Bank bring-up (see ACTUATOR BANK POWER): wait for the powered chip, set it all-OFF, then say BANK,UP.
+void bankTick() {
+  if (!bankOn || bankUpSent) return;
+  if (millis() - bankOnMs < BANK_SETTLE_MS) return;
+  if (millis() - bankProbeMs < BANK_PROBE_MS) return;
+  bankProbeMs = millis();
+  if (pcfPresent() && pcfWrite(0xFFFF)) {
+    bankUpSent = true; pcfFailCount = 0; lastPcfProbeMs = millis();
+    if (pcfFaultReported) { pcfFaultReported = false; reply("PCF_OK"); }
+    reply("BANK,UP");
+    return;
+  }
+  if (millis() - bankOnMs > BANK_UP_BUDGET_MS) {
+    bankUpSent = true;                              // stop probing here; pcfHealth reports and keeps watching
+    pcfFailCount = PCF_FAIL_LIMIT;
+    reply("BANK,FAIL");
+  }
+}
+// The bank lost its supply (BANK,OFF). Nothing ESP2 believes about the chip's outputs is true any more:
+// it comes back all-HIGH (all OFF), so the shadow says so too, and any job that was using it is over.
+void bankPowerLost() {
+  bool busy = (wo.active || step != SEQ_NONE || testMode || primeLine != "" || exRunOffAt != 0);
+  if (busy) {
+    stopAllCmd();                                   // the STOP_ALL path: credits water, ends every session
+    reply("INFO,BANK,OFF_STOPPED");                 // ESP1 only cuts a busy bank for an E-stop or a frozen ESP2
+  } else {
+    battPathReset();                                // P0 is gone with the chip: the boards are on main
+  }
+  if (!(pcfShadow & (uint16_t)(1u << OUT_INVERTER))) apInvOffMs = millis();   // inverter just lost power
+  pcfShadow = 0xFFFF;
+  bankOn = false; bankUpSent = false;
+  pcfFailCount = 0; pcfFaultReported = false;       // an unpowered chip is not a fault
+}
 void pcfHealth() {
+  if (!bankOn || !bankUpSent) return;               // bank unpowered (idle) or still coming up: not a fault
   if (testMode) return;                             // no PCF_FAIL/PCF_OK while manually exercising relays (Testing)
   if (millis() - lastPcfProbeMs >= PCF_PROBE_MS) {  // periodic active probe (covers idle)
     lastPcfProbeMs = millis();
@@ -2069,6 +2156,23 @@ void pollEsp1() {
   }
 }
 
+// STOP_ALL from ESP1, and the stop a lost actuator bank needs (bankPowerLost).
+void stopAllCmd() {
+  creditRunningStage();                    // read the meter before the stop detaches it
+  doseJMarkStopped();                      // before stopAll: its P0 drop may be the last thing we do
+  stopAll(); step = SEQ_NONE; wo.active = false; faultHeld = false; detachFlow();
+  resumeTimed = false; lastHoldFlow = false;           // clear the timed-recovery latch
+  testMode = false; testHeldBit = -1; testCapped = false;
+  if (primeLine != "") stopPrime();                    // drop any prime
+  calId = "";                                          // and any calibration stream
+
+  // Cancel any in-flight one-shot timers so loop() can't emit a stray late DONE
+  // (DONE,EXERCISE) after the stop. NOTE: mixTankL is kept (persisted) -- the tank may
+  // still physically hold water, and the next run must account for it (no overfill).
+  exRunOffAt = 0; exRunBit = -1; exRunAc = 0; exRunPumpOn = false;
+  reply("DONE,STOP_ALL");
+}
+
 void dispatch(const String &payload) {
   // tokenize
   // 40, not 24: a full FERTIGATION work order is 34 tokens
@@ -2086,23 +2190,28 @@ void dispatch(const String &payload) {
   String cmd = tok[0];
 
   // ---- always-honored commands ----
-  if (cmd == "STOP_ALL") {
-    creditRunningStage();                    // read the meter before the stop detaches it
-    doseJMarkStopped();                      // before stopAll: its P0 drop may be the last thing we do
-    stopAll(); step = SEQ_NONE; wo.active = false; faultHeld = false; detachFlow();
-    resumeTimed = false; lastHoldFlow = false;           // clear the timed-recovery latch
-    testMode = false; testHeldBit = -1; testCapped = false;
-    if (primeLine != "") stopPrime();                    // drop any prime
-    calId = "";                                          // and any calibration stream
-
-    // Cancel any in-flight one-shot timers so loop() can't emit a stray late DONE
-    // (DONE,EXERCISE) after the stop. NOTE: mixTankL is kept (persisted) -- the tank may
-    // still physically hold water, and the next run must account for it (no overfill).
-    exRunOffAt = 0; exRunBit = -1; exRunAc = 0; exRunPumpOn = false;
-    reply("DONE,STOP_ALL");
-    return;
+  if (cmd == "STOP_ALL") { stopAllCmd(); return; }
+  // ---- actuator bank power, from ESP1 (3 Dec 2026; see ACTUATOR BANK POWER) ----
+  if (cmd == "BANK") {
+    String sub = (n >= 2) ? tok[1] : "";
+    if (sub == "ON") {
+      if (!bankOn) { bankOn = true; bankUpSent = false; bankOnMs = millis(); bankProbeMs = 0; }
+      else if (bankUpSent && !pcfFaultReported) reply("BANK,UP");   // a repeat: re-confirm, never re-write
+      return;
+    }
+    if (sub == "OFF") { if (bankOn) bankPowerLost(); return; }
+    reply("INVALID,BANK"); return;
   }
   if (cmd == "STATUS_REQ") { reply("STATUS,ESP2,OK"); return; }
+  // Anything that can move a relay needs a powered bank. ESP1 waits for BANK,UP before sending any of these;
+  // this is the second line, so a stray one is refused rather than written into an unpowered chip.
+  {
+    bool needsBank = cmd == "PRIME_START" || cmd == "EXERCISE" ||
+                     cmd.startsWith("SEQ_IRRIGATION_") || cmd.startsWith("SEQ_FERTIGATION_") ||
+                     (cmd == "TEST" && n >= 2 && tok[1] == "ENTER") ||
+                     (cmd == "BATTBK" && n >= 2 && tok[1] == "ON");
+    if (needsBank && !bankReady()) { reply("BUSY,BANK_OFF"); return; }
+  }
   // Pump-selector result relayed by ESP1: SERVO,<TRANSFER|BOOSTER>,<OK|FAIL>,<seq>. Only the answer to the
   // request in flight counts -- a late reply to an older request (other pump or older seq) is ignored.
   if (cmd == "SERVO") {
@@ -2196,7 +2305,7 @@ void dispatch(const String &payload) {
     // confirmation ambiguity -- ESP1 can conclude "ESP2 restarted" and eventually escalate to
     // RESET_SELF while ESP2 is in fact still executing correctly), persist whatever mixTankL
     // already holds before the reboot discards RAM state. This only saves what's already been
-    // metered up to this point, including the in-flight stage's litres. A raw GPIO4 cut with no STOP_ALL
+    // metered up to this point, including the in-flight stage's litres. A raw GPIO4 (bank) cut with no STOP_ALL
     // ahead of it remains the documented gap (CLAUDE.md's P17 section).
     creditRunningStage();
     if (wo.active || step != SEQ_NONE) tankSave();
@@ -2489,6 +2598,7 @@ void startWorkOrder() {
   doseIdx = 0;
   woWaterL = 0.0f;
   woEstimated = false;
+  woFillDry = false;                 // a new work order: no fill of it has run dry yet
   woRateWarned = 0;                  // a weak pump is reported once per work order
   // A dosed tank left by a reset or a stopped run. Same column: dose only what is still owed. Another
   // column: that batch goes there as it is, so add nothing on top, and ESP1 raises DOSE_CARRY.
@@ -3002,6 +3112,15 @@ int stagePoll() {
   // A fill stops at its run time, counted from the inverter switch-on, whatever the level reading is doing at that
   // moment: a gap in the LEVEL lines must never let the transfer run on past it (2026-11-17).
   if (sgTankSign > 0 && sgXferTimed && !sgXferStopped && xferDue(now)) {
+    // ...inside an open empty window (3 Dec 2026, reservoir probe): judge what it has seen, on the last accepted
+    // mixing-tank reading (none fresh: no verdict, as before). A fill shorter than one window otherwise ends "on time",
+    // settles a minute, finds nothing came, and tops up -- a second dry run of the transfer pump.
+    if (mixLevelFresh() &&
+        ewEmptyAtEnd(resWin, srcLowRes.counting, lfMix.med, now, RES_EMPTY_END_MIN_MS, RES_EMPTY_RISE_L)) {
+      sgFailWhy = "RES_EMPTY_WINDOW_END";
+      sgXferStopped = true; sgLastMovedL = lfMix.med - sgMixBaseL;
+      return -5;
+    }
     sgLastMovedL = xferTimerL(now); sgLastMovedMs = now;
     return 1;
   }
@@ -3071,7 +3190,8 @@ int stagePoll() {
     float byTime = xferTimerL(now);
     sgLastMovedL = byTime; sgLastMovedMs = now;
     xferWeakCheck(levelsL, byTime, now);
-    if (xferDue(now)) return 1;                                // rule 2: the run time is reached
+    if (xferDue(now)) return 1;                                // rule 2: the run time is reached (the early stop above
+                                                               //   catches it first, and judges an open empty window)
     // Two-step fill (2026-11-18): the live level reached this run's cut level before its run time -- the pump is faster
     // than the rate it was timed with. A normal end: the settle measures it and a top-up makes up the rest. Judged
     // once per new accepted sample, FILL_CUT_SAMPLES in a row, at a believable pace.
@@ -3426,7 +3546,10 @@ static int fillStep(int c, bool flush) {
       endMeteredStage(); fillSettleBegin(false);
     }
     else if (r == -3) { fillStoppedHigh(); fillSettleBegin(true); }    // at the overflow limit: measure, never top up
-    else if (r == -5) { fillStoppedDry();  fillSettleBegin(true); }    // the reservoir is empty: the same
+    else if (r == -5) {                                                // the reservoir is empty: the same
+      fillStoppedDry(); fillSettleBegin(true);
+      if (!flush) woFillDry = true;                                    // the MAIN fill: no dose on top (woFillDry)
+    }
     else if (r == -1) levelFlowFail("TRANSFER");
     else              acStageHold(r, "TRANSFER");
     return 0;
@@ -3501,7 +3624,14 @@ void runSequence() {
      * (measured level - learned floor). Planned from a settled level (waterStageGate), timed by the transfer pump's
      * run time, then settled, measured and topped up (fillStep, 2026-11-17 user rule).                            */
     case SEQ_FILL: {
-      if (fillStep(c, false) == 1) goStep(wo.fertigate ? SEQ_DOSE : SEQ_DELIVER);
+      if (fillStep(c, false) == 1) {
+        if (wo.fertigate && woFillDry) {
+          // The fill ran dry (woFillDry): deliver what came in, unfertilised. Settled and measured by now.
+          wo.fertigate = false; wo.flushPct = 0;
+          reply("INFO,DOSE_SKIPPED|by=RES_EMPTY|tank=" + String(mixTankL, 2));
+        }
+        goStep(wo.fertigate ? SEQ_DOSE : SEQ_DELIVER);
+      }
       break;
     }
 
@@ -3862,6 +3992,9 @@ void bootReports() {
  *  recovers on its own, even if ESP1 wrongly believes it is silent. Never fires
  *  during any real activity (a held fault MUST survive until the operator resolves
  *  it). mixTankL is NVS-persisted, so the tank volume survives the reboot.
+ *
+ *  2 Dec 2026: the window is 24 h, not 30 min. ESP2 is never powered down during idle (permanent supply since 3 Dec), so idle is the
+ *  rig's normal state and a 30 min window would reboot ESP2 ~48 times a day. See IDLE_RESET_MS.
  * ========================================================================== */
 void idleResetTick() {
   // A backup hold counts as activity: this reboot would drop P0 and put the boards on the flat main battery.

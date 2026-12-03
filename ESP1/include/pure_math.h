@@ -450,4 +450,37 @@ static inline bool windowOpenOrSoon(uint16_t mod, uint16_t s, uint16_t e, uint16
   return s > mod && (uint16_t)(s - mod) <= preMin;
 }
 
+/* ---------------------------------------------------------------------------------------------------------------------
+ *  RAIN HOLD   (3 Dec 2026)
+ *
+ *  This rig has no rain sensor. The owner, 3 Dec 2026: "If window 6:00-8:00 daily high humidity the afternoon window
+ *  should not be higher than 70% so 90-100% is safe" -- i.e. air humidity is a usable rain signal in the AFTERNOON
+ *  and a useless one at dawn. That is the whole design:
+ *
+ *    - at 06:00-08:00, the default service window, relative humidity here sits at its daily maximum and routinely
+ *      reads 90-100% on a completely dry morning. A humidity gate over that window would refuse irrigation almost
+ *      every day. So the gate STANDS DOWN outside the hours below -- it is not merely unhelpful there, it is harmful.
+ *    - in the afternoon the baseline is <= 70%, so 90%+ means water in the air that is not coming out of the tank.
+ *      Refuse the run; it costs one window, and the column is still checked on the next tick, so the run happens as
+ *      soon as the air dries rather than being lost for the day.
+ *
+ *  `mod` is minutes since local midnight (as windowAt()). The band is inclusive at the start, exclusive at the end,
+ *  so a window set to begin exactly at RAIN_HOLD_TO is not gated.
+ * ------------------------------------------------------------------------------------------------------------------ */
+static inline bool rainHoldHours(uint16_t mod, uint16_t fromMin, uint16_t toMin) {
+  if (fromMin >= toMin) return false;              // a nonsense band gates nothing, rather than gating everything
+  return mod >= fromMin && mod < toMin;
+}
+
+/* Should this run be held back as rain? humValid is false for a failed/absent DHT read, and then the answer is
+ * always NO: withholding water because a sensor died would kill the plants far quicker than one wasted run. The
+ * gate fails OPEN, deliberately, and the caller logs when it holds. */
+static inline bool rainHold(bool humValid, float humPct, uint16_t mod,
+                           uint16_t fromMin, uint16_t toMin, float holdAtPct) {
+  if (!humValid) return false;
+  if (!(humPct >= holdAtPct)) return false;
+  if (!(humPct <= 100.0f)) return false;           // above 100% is a broken sensor, not weather
+  return rainHoldHours(mod, fromMin, toMin);
+}
+
 #endif // PURE_MATH_H
