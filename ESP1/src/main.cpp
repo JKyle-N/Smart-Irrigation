@@ -46,6 +46,18 @@
 #include "pure_math.h"           // soil/level/pulse maths -- host-testable, see ESP1/test/
 #include "gsm_modem.h"           // A7670C SMS driver -- host-tested against a simulated modem
 #include "run_plan.h"            // a column's Operation (Automatic / Manual) and its day plan (2026-11-18)
+#include "link_rescue.h"         // PLAN B (19 Nov 2026): link watchdog + the website's link ping, see that file
+#include "log_sync.h"            // PLAN B (19 Nov 2026): today's SD log kept on the website by itself, see that file
+#include "tls_pool.h"            // LINK FIX (20 Nov 2026): the two TLS record buffers reserved at boot, see that file
+#include "live_watch.h"          // LIVE (23 Nov 2026): a report every 10 s while a website page watches, see that file
+#include "fb_link.h"             // LINK FIX 2: a 401 the rules caused vs the token's own (fbDbDenied), FB_SMALL_QUERY
+#include "water_learn.h"         // WATER LEARNING (2 Dec 2026): litres per moisture point, learned from finished runs
+#include "calib_store.h"          // CALIBRATION BACKUP (2 Dec 2026): the SD journal an erase_flash cannot touch
+#include "nano_reset.h"          // NANO HW RESET (2 Dec 2026): the third recovery rung, on GPIO32 -- see that file
+#include "ota_update.h"          // CLOUD OTA (3 Dec 2026): manifest checks, the safety gate, the streamed base64 decode
+#include "fb_slots.h"            // THREE DEVICE ACCOUNTS (3 Dec 2026): credential slots 1-3, tried in order
+#include <Update.h>              // CLOUD OTA: writes the other app slot (min_spiffs.csv), checks the MD5, commits
+#include <esp_ota_ops.h>         // CLOUD OTA: which slot is running and which one would receive
 #include "../../shared/rig_constants.h"   // WATER_BUDGET_L, MIXING_TANK_MAX_L, MIX_HIGH_PCT: shared with ESP2
 // A millis() stamp that is never 0 (0 = "not set") and never in the future (2026-11-17). The old `t | 1` made every even
 // stamp 1 ms ahead of the clock, so `now - stamp` taken in the same millisecond wrapped to ~49 days and a timeout fired
@@ -85,6 +97,12 @@ static inline unsigned long nzMs(unsigned long t) { return t ? t : 1UL; }
 #define BTN_BACK      15
 #define BTN_MODE       2
 #define ESP2_PWR_PIN   4        // ESP2 power relay (active HIGH)
+#define ESP2_EN_PIN   14        // ESP2 EN (reset), 2 Dec 2026. Open-drain: LOW resets ESP2, released = high-Z.
+                                // Same 3.3 V domain as ESP1, and ESP2's board already has the 10k pull-up and
+                                // 100 nF on EN, so no transistor and no divider -- unlike the Nano's 5 V RESET.
+#define NANO_RST_PIN  32        // Nano RESET, rung 3 (2 Dec 2026). HIGH = reset asserted (low-side
+                                // transistor; the Nano's RESET sits at 5 V and ESP32 pins are not 5 V
+                                // tolerant, so it is NEVER wired straight here). See include/nano_reset.h.
 #define PIN_BATT_I    34        // old opto current channel: read 0.00 A on every sample, no longer used
 #define PIN_BATT_V    35        // battery VOLTAGE via opto -> ADC1 (nonlinear; polynomial-calibrated)
 
@@ -146,6 +164,37 @@ int8_t colSoilStart[NUM_COLUMNS] = { -1, -1, -1 };
 int8_t colSoilWet[NUM_COLUMNS]   = { -1, -1, -1 };
 static int colStartPct(int c) { return effPct(colSoilStart[c], soilStartPct); }
 static int colWetPct(int c)   { return wetEffPct(effPct(colSoilWet[c], soilWetPct), colStartPct(c)); }
+
+/* ---- Water learning (2 Dec 2026, include/water_learn.h) ------------------ *
+ * Every finished run already carries a calibration sample: the litres ESP2 metered, the column's moisture before,
+ * and its moisture two hours later. k_obs = litres / rise, and the estimate is a forgetting least-squares slope
+ * over those samples -- see water_learn.h for why it is a slope and not a mean of ratios, and for the field-capacity
+ * feedback path that makes an unguarded version of this walk itself into permanent overwatering.
+ *
+ * SHADOW MODE (WATER_LEARN_ACTS 0): the learner watches, estimates and reports. It does NOT size a watering --
+ * WATER_BUDGET_L still does that -- so an estimate that is wrong cannot reach the plants. Compare the reported
+ * learnK against the hand figure for a week before even considering raising the flag, and raising it also means
+ * sending the litres to ESP2 (the ",WATER,<L>" token sendWorkOrder() does not send today) and sizing calcDose()
+ * and BATCHV from the same number, or the dose would be mixed for one volume and the tank filled to another.
+ *
+ * k0 and p_FC come from the manual calibration (Moisture_Water_Budget_Calibration.docx sections 4-5). While they
+ * are unset every sample is refused with WL_REJ_NO_CAL and nothing is learned: dormant is the safe default, and an
+ * uncalibrated rig behaves exactly as it did before this feature existed. */
+#ifndef WATER_LEARN_ACTS
+#define WATER_LEARN_ACTS 1        // RAISED 3 Dec 2026 on the owner's instruction. 0 = shadow (report only).
+#endif
+float   colK0[NUM_COLUMNS]    = { 0.0f, 0.0f, 0.0f };   // k0, litres per moisture point; 0 = not calibrated [MEASURE]
+int8_t  colFcPct[NUM_COLUMNS] = { -1, -1, -1 };         // p_FC, probe %;               -1 = not measured    [MEASURE]
+WaterLearn wlState[NUM_COLUMNS];                        // the estimate, core 1 only (the report reads the snapshot)
+WlAvg      wlAvgCol[NUM_COLUMNS];                       // short rolling mean of each column's moisture
+int16_t    wlPreMoist[NUM_COLUMNS] = { -1, -1, -1 };    // the reading captured as a run started
+uint16_t   wlRefused[NUM_COLUMNS]  = { 0, 0, 0 };       // samples thrown away, ever
+uint8_t    wlLastWhy[NUM_COLUMNS]  = { WL_WHY_NONE, WL_WHY_NONE, WL_WHY_NONE };  // last WlVerdict; NONE = no
+                                                        // sample judged yet (WL_OK is 0, so a zero would lie)
+bool       wlRestored[NUM_COLUMNS] = { false, false, false };  // this column's calibration came back from the SD card
+/* One run waiting for its two-hour reading. The struct and its sequencing (arm, supersede, spoil, the wrap-safe due
+ * test) live in water_learn.h so the host tests exercise them: on the rig each attempt would cost two hours. */
+WlPending wlPend[NUM_COLUMNS];
 /* ---- NPK 7-in-1 trust thresholds ----------------------------------------- *
  * The probe reads moisture and N/P/K unreliably in unsaturated soil, so neither is trusted blindly:
  *  AGREE  how far its moisture may sit from the capacitive pair before it is dropped from the
@@ -156,12 +205,22 @@ static int colWetPct(int c)   { return wetEffPct(effPct(colSoilWet[c], soilWetPc
  * decided on dry-ish soil, and a floor at or above that would disable fertigation permanently.  */
 // NPK_MOIST_AGREE_PCT and NPK_MIN_MOIST_PCT now live in include/pure_math.h, beside the soil
 // blending that enforces them, so the host tests exercise the same numbers the firmware runs.
-// DEFAULT (AUTO) per-column service window, minutes since midnight {start, end}  [TBD]
-const uint16_t DEF_WIN_START[NUM_COLUMNS] = { 6*60, 8*60, 6*60 };   // 06:00 / 08:00 / 06:00
-const uint16_t DEF_WIN_END[NUM_COLUMNS]   = { 8*60, 10*60, 8*60 };  // 08:00 / 10:00 / 08:00
-// MANUAL (operator-set) window, used when colSchedMode==SCHED_MANUAL (sec.18.10.7.2).
-uint16_t COL_WIN_START[NUM_COLUMNS] = { 6*60, 8*60, 6*60 };
-uint16_t COL_WIN_END[NUM_COLUMNS]   = { 8*60, 10*60, 8*60 };
+// DEFAULT (AUTO) per-column service window, minutes since midnight {start, end}.
+// 30 Nov 2026 (the owner: "change the default time to 6:00 am - 8:00 am. Since i notice the zone B is different"): every
+// column 06:00-08:00 (B was 08:00-10:00). The columns are watered one after another (one run at a time, a few minutes
+// each: 5 L, stages capped at 3 min), so the three fit in the window; A and C shared it already.
+/* RAIN HOLD (3 Dec 2026, the owner): no rain sensor, so afternoon humidity stands in for one. Only armed between
+ * these hours -- at the 06:00-08:00 window humidity is at its daily peak (90-100% on a dry morning) and would
+ * refuse nearly every run. See rainHold() in pure_math.h for the reasoning and the fail-open rule. */
+const uint16_t RAIN_HOLD_FROM_MIN = 10*60;   // 10:00 -- by now the baseline is <= 70%          [CONFIRM]
+const uint16_t RAIN_HOLD_TO_MIN   = 18*60;   // 18:00 -- after dusk humidity climbs again       [CONFIRM]
+const float    RAIN_HOLD_HUM_PCT  = 90.0f;   // hold at or above this                           [CONFIRM]
+const uint16_t DEF_WIN_START[NUM_COLUMNS] = { 6*60, 6*60, 6*60 };   // 06:00 / 06:00 / 06:00
+const uint16_t DEF_WIN_END[NUM_COLUMNS]   = { 8*60, 8*60, 8*60 };   // 08:00 / 08:00 / 08:00
+// MANUAL (operator-set) window, used when colSchedMode==SCHED_MANUAL (sec.18.10.7.2). These are only the values before
+// NVS is read; a column's saved own times are kept.
+uint16_t COL_WIN_START[NUM_COLUMNS] = { 6*60, 6*60, 6*60 };
+uint16_t COL_WIN_END[NUM_COLUMNS]   = { 8*60, 8*60, 8*60 };
 // Schedule axis per column: AUTO = use DEF_* window; MANUAL = use COL_WIN_* (perpetual).
 enum SchedMode { SCHED_AUTO = 0, SCHED_MANUAL = 1 };
 uint8_t colSchedMode[NUM_COLUMNS] = { SCHED_AUTO, SCHED_AUTO, SCHED_AUTO };
@@ -532,16 +591,44 @@ const uint16_t      LOG_FLUSH_LINES       = 20;
 // logBuf grow unbounded on the heap. Every other failure path already drops the buffer.
 const size_t        LOG_BUF_MAX           = 8192;
 const uint8_t       GARBAGE_LIMIT         = 5;       // consecutive (spec sec.18.9.5)
-// (Nano hardware-reset layer removed -- P17 is now the master cutoff; ladder is 2 layers, sec.18.9.5.1)
+// Nano recovery is a 3-LAYER ladder again (2 Dec 2026): WDT -> RESET_REQ -> a real pulse on NANO_RST_PIN.
+// The OLD rung 3 (PCF8575 P17 -> transistor -> RESET) is still gone -- P17 is the master actuator cutoff
+// (sec.19.4.8). The new one is ESP1's own GPIO32. See include/nano_reset.h and escalateNanoRecovery().
 
-/* ---- ESP2 power model: OFF during idle (power-saving, spec sec.18.8) ------ *
- * ESP2 is unpowered in IDLE_STATE. It is powered ON only for: startup validation,
- * a scheduled run (warm-up -> READY -> work order -> OFF), Testing, recovery, and
- * the last-resort HW Nano reset (sec.18.9.5.2). Warm-up bounds the boot wait.    */
+/* ---- ESP2 power model: ALWAYS ON since 2 Dec 2026 (was OFF during idle, sec.18.8) *
+ * ESP2 used to be unpowered in IDLE_STATE and powered ON only for startup validation, a scheduled run
+ * (warm-up -> READY -> work order -> OFF), Testing and recovery. Since 2 Dec 2026 it simply stays on, so
+ * the warm-up wait below is only reached after a reset rung or a power-cycle -- not on every run.
+ * The HW Nano reset no longer involves ESP2 at all: it is ESP1 GPIO32 (include/nano_reset.h).            */
 const unsigned long ESP2_WARMUP_TIMEOUT_MS = 8000;   // ESP2 cold-boot -> READY budget
-// Recovery ladder: try a cheap soft reset (RESET_SELF) before the relay power-cycle. This is the
+// Recovery ladder (3 rungs since 2 Dec 2026): RESET_SELF -> an EN pulse on ESP2_EN_PIN -> the relay
+// power-cycle. The EN rung is preferred over the relay because it leaves the PCF8575 powered. This is the
 // RESET_SELF -> READY budget; if ESP2 stays dark past it we escalate to esp2PowerCycle() (sec.18.9).
 const unsigned long ESP2_SOFT_RESET_TIMEOUT_MS = 10000;  // ESP2 cold-boot 8s + margin for frame/stopAll
+
+/* ---- ESP2 ALWAYS ON (2 Dec 2026) ----------------------------------------- *
+ * The owner, 2 Dec 2026: "esp2 is powered on all the time, emergency stop is not necessarily turning off the
+ * esp2 all together. Esp1 instead controls the reset of the esp2 just incase of freezing."
+ *
+ * So ESP2 keeps its power in normal operation (sec.18.8's OFF-during-idle is retired) and a freeze is cured by
+ * pulsing ESP2_EN_PIN instead of dropping its supply. Two things are deliberately KEPT:
+ *
+ *  1. GPIO4 still cuts on `force`. esp2SetPower(false, true) is the E-stop and the frozen-ESP2 backstop, and it
+ *     is the only thing that makes the actuator bank hardware-dead: the relay feeds ESP2 *and* the PCF8575, so
+ *     cutting it drops P17, the master actuator cutoff (sec.19.4.8), whatever ESP2's firmware is doing.
+ *     An EN reset does NOT do that -- the PCF8575 keeps its own power and holds its outputs until ESP2 reboots
+ *     and re-initialises it (~2-8 s). That is fine for a freeze; it is not a substitute for an emergency stop.
+ *     If ESP2 is ever moved onto permanent power so the relay feeds ONLY the PCF8575, this code needs no change
+ *     and the E-stop regains full hardware authority while ESP2 stays alive to report it.
+ *  2. setup() still parks GPIO4 LOW, so an ESP1 reboot continues to leave the actuators dead until
+ *     STARTUP_SYNC deliberately powers the bank up. Always-on means "never cut for power saving", not
+ *     "powered before anyone has checked the rig".
+ *
+ * Set ESP2_ALWAYS_ON to 0 to return to the OFF-during-idle model; nothing else needs touching. */
+#ifndef ESP2_ALWAYS_ON
+#define ESP2_ALWAYS_ON 1
+#endif
+const unsigned long ESP2_EN_PULSE_MS = 5;        // EN low; ESP2's 100 nF/10k makes anything over ~1 ms certain
 // Comm-recovery workaround (sec.18.9): power-cycling ESP2 can't fix a wedged ESP1 UART RX or a broken link,
 // so cap the fast power-cycles, then latch ESP2_COMM_LOST and fall back to a gentle slow-retry (no relay
 // hammering). Every attempt also re-inits ESP1's own UART (esp2ReinitUart), the one side cycling ESP2 misses.
@@ -779,6 +866,11 @@ uint8_t garbageCount = 0;
 long    lastResetDayStamp = -1;
 bool    nanoResetReqInFlight = false;
 unsigned long nanoResetReqMs = 0;
+// Rung 3 (2 Dec 2026, include/nano_reset.h). A hardware pulse is heavier than RESET_REQ, so it is counted and
+// capped per day; nanoHwResetsToday is cleared at midnight with the other daily counters.
+bool          nanoHwResetInFlight = false;
+unsigned long nanoHwResetMs = 0;
+volatile uint8_t nanoHwResetsToday = 0;   // read on core 0 for the report; see fbDenied for the precedent
 
 /* ---- ESP2 work-order FSM ------------------------------------------------- */
 // WO_PENDING = built and owned, but NOT yet transmitted because ESP2 is still cold-booting.
@@ -808,14 +900,18 @@ unsigned long esp2OffMs = 0;     // timestamp ESP2 power was cut, for the power-
 const unsigned long POWER_CYCLE_OFF_MS = 3500;   // hold ESP2 relay OFF long enough for its rail to fully
                                                  // discharge -> clean power-on-reset (a short off can leave a
                                                  // half-reset ESP2 that only a manual EN clears; boot-hang fix)
-// Recovery escalation ladder: soft reset (RESET_SELF) first, power-cycle as last resort (sec.18.9).
+// Recovery escalation ladder: RESET_SELF, then an EN reset (2 Dec 2026), then the power-cycle as the last
+// resort -- it is the only rung that drops the PCF8575 with it, which is why it stays last (sec.18.9).
 bool esp2SoftResetTried = false; // soft reset already attempted this recovery episode
+bool esp2EnResetTried = false;   // ...and the EN hardware reset (rung 2 of 3, 2 Dec 2026)
+volatile uint16_t esp2EnResets = 0;  // EN pulses since boot (diagnostics: proves the GPIO14 wire works);
+                                 // written on core 1, read on core 0 for the report -- aligned, so atomic
 unsigned long esp2RecoverMs = 0; // when RESET_SELF was sent (soft-reset READY-wait timeout reference)
 uint8_t       esp2FastCycles  = 0;      // power-cycles in the current comm-failure episode (cap: sec.18.9)
 bool          esp2CommLost    = false;  // latched after the fast cap; slow-retry owns recovery (not the fast loop)
 unsigned long esp2SlowRetryMs = 0;      // last gentle slow-retry attempt while esp2CommLost
 
-/* ---- ESP2 power lifecycle (OFF-during-idle model) ------------------------- *
+/* ---- ESP2 power lifecycle (ALWAYS ON since 2 Dec 2026; see ESP2 ALWAYS ON above) -- *
  * esp2Powered  : current relay state mirror (avoids redundant digitalWrites + lets
  *                callers reason about power without reading the pin).
  * pendingRun   : a column run waiting for ESP2 to finish booting (warm-up phase).
@@ -1015,7 +1111,10 @@ const uint16_t      TS_TIMEOUT_MS       = 4000;    // connect / answer budget pe
  *           stop) are still read every FIREBASE_COMMAND_POLL_MS, and a fault still pushes at once.
  *   IDLE    everything else.
  * The website reads the pace from meta.refreshMs and the mode from meta.linkMode, and works out "late" and "lost" from
- * them, so these numbers can change here without a website change. Keep it that way: one table, here. */
+ * them, so these numbers can change here without a website change. Keep it that way: one table, here.
+ * LIVE (23 Nov 2026, the owner: "must be realtime but possible that ESP1 can handle"): the two paces below are now for
+ * when NOBODY watches. While a website page is open and on screen (it beats irrigation/viewer/at every 30 s) the pace is
+ * LW_PACE_IDLE_MS (10 s) / LW_PACE_BUSY_MS (15 s), and a change of state or pump is pushed at once: live_watch.h. */
 const unsigned long FB_PACE_IDLE_MS          = 60000;   // one report a minute (the pace before 17 Nov)
 const unsigned long FB_PACE_BUSY_MS          = 60000;   // a run or one coming up: the rig comes first (20 s before 17 Nov)
 const unsigned long FB_REFRESH_GAP_IDLE_MS   = 10000;   // the Refresh button / page open, idle
@@ -1032,6 +1131,11 @@ const uint8_t       FB_REJOIN_AFTER_FAILS    = 10;
 // waiting for the 204 (http=-11): 6 s was too short for the reply on this link. Connect stays 6 s.
 const uint16_t      FB_CONNECT_TIMEOUT_MS    = 6000;
 const uint16_t      FB_REPLY_TIMEOUT_MS      = 12000;
+// LINK FIX 2 (23 Nov 2026): a TLS handshake that gets no answer gives up after this many seconds. The core's default is
+// 120 s (WiFiClientSecure), and every request in one netTask pass that needed a new session waited it out in turn: on
+// 18 Nov 21:32-21:38 (-87 dBm, SD log) netTask stood still for over 5 minutes (FAULT WARN|NET_STALL) with no command
+// read and no report. A handshake here takes ~1-3 s, ~10 s with a lost packet or two; past that the next poll tries again.
+const unsigned long FB_HANDSHAKE_TIMEOUT_S   = 15;
 enum LinkMode : uint8_t { LINK_IDLE = 0, LINK_BUSY = 2 };   // 1 was WATCHED (30 s while a page was open), 18 Nov e-f
 volatile bool       linkBusyFlag = false;               // core 1 (telemetryCollect) -> core 0
 volatile uint32_t   fbLinkResets = 0, fbWifiRejoins = 0;   // recovery counters since this start (diagnostics)
@@ -1043,9 +1147,27 @@ char                fbReplyLog[176] = "";
 volatile bool       fbReplyLogPending = false;
 const unsigned long FB_PUSH_MIN_GAP_MS        = 5000;   // floor between error-triggered out-of-band pushes
 const unsigned long FB_PUSH_FRESH_WAIT_MS     = 2500;   // longest a push waits for a snapshot taken after its event
+// LINK FIX 2 (ported 2 Dec 2026): Firebase answers 401 both for a token it no longer takes and for a request the rules
+// refuse. Only the first is a reason to renew. See fbDb401() -- before it, one refused path renewed the token every few
+// seconds (two new TLS sessions each time) until Google refused and the backoff ladder took over.
+const unsigned long FB_401_RENEW_GAP_MS       = 60000;  // a 401 about the TOKEN renews it at most once a minute
+// The four small nodes in one request (firebasePollSmall). While the deployed rules don't allow that query ESP1 reads
+// them one by one, exactly as before, and tries the single request again this often.
+const unsigned long FB_SMALL_RETRY_MS         = 30UL * 60UL * 1000UL;
+// The combined request's cadence while NOBODY watches. It carries irrigation/viewer, so this value IS how fast ESP1
+// notices a page opening: kept equal to the old dedicated viewer poll (FB_VIEWER_POLL_MS) so "live within a few
+// seconds" is unchanged. 27 Nov 2026 polled a flat 3 s, which cost MORE than the quiet polls it replaced while idle.
+const unsigned long FB_SMALL_QUIET_POLL_MS    = 6000;
 // Command poll cadence. The TLS connection is REUSED between polls (fbClient/fbHttp below),
 // so this is one small GET on an open socket -- not a handshake every 3 s.
 const unsigned long FIREBASE_COMMAND_POLL_MS  = 3000;
+// LINK FIX (20 Nov 2026): the command poll asks Firebase for the waiting rows only (an index on status, see
+// firebasePollCommands). Without that index in the deployed rules it falls back to the 18h window and asks again this often.
+const unsigned long FB_CMD_INDEX_RETRY_MS     = 30UL * 60UL * 1000UL;
+// LINK FIX (20 Nov 2026): the hold-to-run node (irrigation/testHold) while Manual/Test isn't held. The website shows its
+// hold buttons only once ESP1 has granted Manual/Test, and then this poll is back to every FIREBASE_COMMAND_POLL_MS (every
+// TEST_HOLD_POLL_MS during a hold): 20 requests a minute less while nobody tests anything.
+const unsigned long FB_TESTHOLD_IDLE_POLL_MS  = 15000;
 // Refresh (2026-11-17; LINK PACE since 18 Nov 2026 e). The website's Refresh button, and the page opening or coming back
 // to the front, touch irrigation/viewer/refreshAt. ESP1 polls that node every FB_VIEWER_POLL_MS and answers with a
 // report at once (at most every FB_REFRESH_GAP_IDLE_MS / _BUSY_MS). irrigation/viewer/at (a page being open, 17 Nov to
@@ -1059,8 +1181,25 @@ const uint8_t       FB_UPLOAD_RETRIES              = 3;
 // n= (attempts) and fail= (failures).
 const unsigned long FB_LOG_TRANSITION_MIN_MS       = 10000;
 bool          fbRefreshPending = false;
+// LIVE (23 Nov 2026, live_watch.h): whether a website page is watching. fbLiveWatch is netTask's (core 0); fbWatchSeenMs is
+// its copy for core 1 (telemetryCollect), one aligned 32-bit value written only by core 0.
+LiveWatch         fbLiveWatch   = { -1, 0, false };
+volatile uint32_t fbWatchSeenMs = 0;
+static bool fbWatchedNow() { return liveWatchOn(fbWatchSeenMs, millis()); }
+// QUIET POLLS (26 Nov 2026, live_watch.h; the owner's choice after the load was measured): while no website page watches,
+// Manual/Test is read every FB_MANUAL_QUIET_POLL_MS (3 s before), the hold-to-run node every FB_TESTHOLD_QUIET_POLL_MS
+// (15 s) and "Upload from the rig" every FB_LOGREQ_QUIET_POLL_MS (30 s): only an open page can ask for them. When a page
+// starts watching, netTask sets fbPollNow* and the two that a page uses first are read at once. Commands keep
+// FIREBASE_COMMAND_POLL_MS and irrigation/viewer FB_VIEWER_POLL_MS. About 38 requests a minute with nobody on the website
+// instead of 56; nothing changes while a page watches. Core 0 (netTask) only.
+const unsigned long FB_MANUAL_QUIET_POLL_MS   = 15000;
+const unsigned long FB_TESTHOLD_QUIET_POLL_MS = 30000;
+const unsigned long FB_LOGREQ_QUIET_POLL_MS   = 60000;
+static bool fbPollNowManual = false, fbPollNowLogReq = false;
 static LinkMode linkModeNow() { return linkBusyFlag ? LINK_BUSY : LINK_IDLE; }
-static unsigned long linkPaceMs(LinkMode m) { return m == LINK_BUSY ? FB_PACE_BUSY_MS : FB_PACE_IDLE_MS; }
+static unsigned long linkPaceMs(LinkMode m) {
+  return liveWatchPaceMs(fbWatchedNow(), m == LINK_BUSY, FB_PACE_IDLE_MS, FB_PACE_BUSY_MS);
+}
 static const char *linkModeName(LinkMode m) { return m == LINK_BUSY ? "busy" : "idle"; }
 /* ---- Operator FORCE run limits -------------------------------------------- *
  * A FORCE_RUN is a full irrigation/fertigation with operator-supplied volume and doses -- far more
@@ -1092,6 +1231,23 @@ const uint32_t FB_REPORT_MIN_BLOCK = 6144;
 static inline uint32_t heap8Free()  { return heap_caps_get_free_size(MALLOC_CAP_8BIT); }
 static inline uint32_t heap8Block() { return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT); }
 volatile uint32_t fbTlsSkips = 0;                  // new TLS sessions not tried for want of memory (diagnostics)
+// LINK FIX 2 (ported 2 Dec 2026): 401s the RULES caused, not the token (diagnostics.firebase.denied), and whether the
+// four small nodes currently come in ONE request or four (diagnostics.firebase.smallReads).
+volatile uint32_t fbDenied = 0;
+volatile bool     fbSmallOne = true;               // the single request works (or hasn't been refused yet)
+/* LINK FIX (20 Nov 2026): the TLS pool (tls_pool.h) reserves the two ~16.7 KB record buffers at boot, so a new session
+ * needs only its own small pieces from the heap -- keys, the server's certificates, the handshake state: ~10-16 KB, the
+ * largest ~3 KB. The 17 KB / 24 KB floors above stay for a boot where the pool could not be reserved (it always can: it
+ * is the first thing setup() does). 18h's floors were also measured while the OLD session (the token renewal's, on
+ * another host) still held its memory; fbBegin() now closes that one first (fbCloseSession). */
+const uint32_t FB_TLS_POOL_MIN_FREE  = 16000;
+const uint32_t FB_TLS_POOL_MIN_BLOCK = 4096;
+volatile uint32_t fbReportWaits = 0;               // reports that were due but waited: memory / sign-in / Wi-Fi (link fix)
+static bool fbTlsRoom(uint32_t alsoFree = 0) {
+  if (tlsPoolSlotsFree() >= TLS_POOL_SLOTS)
+    return heap8Free() >= FB_TLS_POOL_MIN_FREE + alsoFree && heap8Block() >= FB_TLS_POOL_MIN_BLOCK;
+  return heap8Block() >= FB_TLS_MIN_BLOCK && heap8Free() >= FB_TLS_MIN_FREE + alsoFree;   // no pool: as 18h did
+}
 // URL is NVS-backed (SoftAP admin form / FBASE SMS) -- never hardcoded in tracked source,
 // same rule as the Supabase creds. Empty URL or firebaseEnabled=false disables the feature.
 String   fbUrl = "";                               // e.g. "https://<ref>-default-rtdb.<region>.firebasedatabase.app"
@@ -1114,7 +1270,23 @@ const char * volatile fbLastSkip = "";             // why the last call sent not
  * refresh token. Only the refresh token is kept long-term: steady-state renewal hits
  * securetoken.googleapis.com, so the password never goes on the wire again and can be
  * erased. All NVS-backed, all netMux-guarded, never logged.                          */
-String   fbEmail = "", fbPassword = "", fbApiKey = "", fbRefresh = "";
+String   fbApiKey = "";
+/* THREE DEVICE ACCOUNTS (3 Dec 2026, fb_slots.h): email, password and refresh token per slot. fbEmail / fbPassword /
+ * fbRefresh are slot 1 under their old names -- references, not copies -- so every path that has always provisioned,
+ * shown or wiped "the" account (FBASE,AUTH, the portal's first form, Forget password, NVS keys fbmail/fbpass/fbref)
+ * still does exactly that, to slot 1. Only fbEnsureToken() and the slot 2/3 setters know there is more than one. */
+String   fbSlotMail[FB_SLOTS], fbSlotPass[FB_SLOTS], fbSlotRef[FB_SLOTS];
+String  &fbEmail = fbSlotMail[0], &fbPassword = fbSlotPass[0], &fbRefresh = fbSlotRef[0];
+volatile uint8_t fbActiveSlot = 0;                 // the slot the current token belongs to; netTask writes it
+volatile int8_t  fbForceSlot  = -1;                // portal/SMS -> netTask: sign in on THIS slot now (-1 = none)
+// Core 0 -> core 1: a slot was refused and the next one took over, for the SD log. Fixed buffer, as fbAuthErrLog.
+char     fbSlotLog[64] = "";
+volatile bool fbSlotLogPending = false;
+static const char *const FB_SLOT_KEY_MAIL[FB_SLOTS] = { "fbmail", "fbmail2", "fbmail3" };
+static const char *const FB_SLOT_KEY_PASS[FB_SLOTS] = { "fbpass", "fbpass2", "fbpass3" };
+static const char *const FB_SLOT_KEY_REF[FB_SLOTS]  = { "fbref",  "fbref2",  "fbref3"  };
+// Can any slot sign in? Takes netMux itself -- never call it holding the lock.
+static bool fbAnySlotUsable();
 String   fbIdToken = "";                           // RAM only -- short-lived, never persisted
 String   fbUid = "";                               // localId from the sign-in: THIS is what RTDB rules
                                                    // match as auth.uid. Shown in the portal so you can
@@ -1191,7 +1363,11 @@ struct FirebaseCommand       { char id[48]; char type[32]; char pump[16];
                                // SET_AC_VOLT, both required (-1 = absent or not a whole number).
                                int   acVMin, acVMax;
                                // SET_AC_AMP, both required, whole tenths of an amp (-1 = absent or not whole).
-                               int   acAMin10, acAMax10; };
+                               int   acAMin10, acAMax10;
+                               // FW_UPDATE (3 Dec 2026): the version the operator expects to install. One byte
+                               // longer than OTA_VER_MAX, so an over-long one stays recognisably over-long
+                               // (otaVersionOk refuses it) instead of being cut to a valid-looking prefix.
+                               char  ver[OTA_VER_MAX + 1]; };
 // A forced run arms a countdown before it fires, so the operator can see the rig accepted it and
 // can still stop it. The default is deliberately non-zero: an immediate start leaves no window to
 // catch a mistyped volume. 0 is still allowed for a deliberate fire-now.
@@ -1201,6 +1377,49 @@ const int COL_PCT_ABSENT = -1000, COL_PCT_BAD = -1001;   // FirebaseCommand.soil
 struct FirebaseCommandStatus { char id[48]; char status[16]; char detail[48]; };
 QueueHandle_t fbCommandQueue = NULL;                // core0 -> core1: requests awaiting validation
 QueueHandle_t fbStatusQueue  = NULL;                // core1 -> core0: results to PATCH back
+
+/* ---- CLOUD OTA (3 Dec 2026) -- see ota_update.h for the policy and CLAUDE.md Rule 6d --------------------------------
+ * FW_VERSION is what an update is matched against: the FW_UPDATE command names the version it wants, the published
+ * manifest names the version it holds, and they must both equal it -- and a version equal to the one running is
+ * refused (ALREADY_RUNNING), which is also what stops a re-sent command reinstalling the same image after the reboot.
+ * At most OTA_VER_MAX-1 (31) characters, so it is NOT the long name in the report's system.firmware: that one is
+ * descriptive and stays as it is. BUMP FW_VERSION FOR EVERY IMAGE YOU PUBLISH; Website_Dev/ota-publish.js reads it out
+ * of firmware.bin (the FWID: marker below) so the manifest can never disagree with the image it describes. */
+#define FW_VERSION "web v.4 (2026-12-02d)"
+static const char FW_ID[] = "FWID:" FW_VERSION;     // the publisher's marker; FW_ID + 5 is the version itself
+struct OtaRequest { char id[48]; char want[OTA_VER_MAX]; };   // core 1 -> core 0: FW_UPDATE passed the rig's gate
+struct OtaLogLine { char text[96]; };                          // core 0 -> core 1: an SD log line (logEvent is core 1)
+QueueHandle_t otaReqQueue = NULL;                   // depth 1: one update at a time, by construction
+QueueHandle_t otaLogQueue = NULL;                   // depth 6: the download's milestones, a handful per update
+enum OtaJobPhase : uint8_t { OTA_JOB_IDLE = 0, OTA_JOB_MANIFEST = 1, OTA_JOB_DOWNLOAD = 2, OTA_JOB_INSTALLED = 3 };
+volatile uint8_t otaPhase = OTA_JOB_IDLE;           // netTask writes it; core 1 reads it for "already updating"
+volatile bool    otaRebootReq = false;              // netTask -> core 1: committed; reboot once nothing is running
+// Core 1 writes the rig's side of the safety gate here once a second (otaLocalTick); netTask copies it, under otaMux,
+// before every step of a download. A spinlock and a POD copy: nothing is computed inside it.
+portMUX_TYPE  otaMux = portMUX_INITIALIZER_UNLOCKED;
+OtaConditions otaLocal = {};
+// netTask's download (core 0 only, so no lock): the request, the manifest, and where it has got to. The report is built
+// on netTask too, so it reads these directly.
+struct OtaJob {
+  char          id[48];             // the FW_UPDATE command row
+  char          want[OTA_VER_MAX];  // the version it asked for
+  OtaManifest   m;
+  uint16_t      chunk;              // the chunk being fetched
+  uint32_t      used;               // its characters already decoded and written: a broken transfer resumes here
+  uint8_t       tries;              // attempts at this step that got nowhere
+  OtaB64        dec;
+  uint32_t      written;            // image bytes handed to Update
+  uint8_t       tenthSaid;          // the last tenth of progress put on the command row
+  unsigned long startMs, nextMs;
+};
+static OtaJob otaJob;
+static char   otaLast[OTA_DETAIL_MAX + 1] = "";   // how the last update this boot ended ("" = none)
+// The app slot an update would be written to (app1 while app0 runs, and the other way round). 0 = there is none --
+// a board still on huge_app.csv, which is why that table had to go (Rule 6d).
+static uint32_t otaPartBytes() {
+  const esp_partition_t *p = esp_ota_get_next_update_partition(NULL);
+  return p ? (uint32_t)p->size : 0;
+}
 char     fbRemoteExerciseId[48] = "";               // command id owning the in-flight pump test ("" = none)
 unsigned long fbLastCommandPollMs = 0;
 // Server-side throttle between ACCEPTED remote actuations: a browser-side lock can be bypassed by a
@@ -1374,6 +1593,9 @@ volatile long logKeepFrom = 0;                     // core 1 -> core 0: the olde
 volatile long webLogReqStamp = 0;                  // core 0 -> core 1: a day the website asked for (0 = none)
 volatile bool uploadWasFb = false;                 // the attempt in flight / just done went to Firebase
 volatile bool uploadReqPartial = false;            // core 1 -> core 0: the requested day is today (still growing)
+volatile bool uploadReqAppend  = false;            // PLAN B: carry on from the website's copy, send only what is new
+volatile bool uploadReqAuto    = false;            // PLAN B: the automatic sync (log_sync.h), not someone asking
+LogSyncState  lsState = {};                        // PLAN B: when today's log was last synced (core 1 only)
 volatile bool adminUploadReq    = false;           // SoftAP admin "Upload logs" button (core0 -> core1)
 volatile bool wifiEnabled   = true;                // Settings > WiFi master switch (STA + telemetry); NVS-kept
 volatile bool wifiConnected = false;
@@ -1453,6 +1675,15 @@ struct TelemetrySnapshot {
   // temperature is genuinely useful, and its moisture now votes in the column average.
   float npkMoist[NUM_COLUMNS], npkTemp[NUM_COLUMNS];
   bool  npkValid[NUM_COLUMNS];
+  // Water learning (2 Dec 2026, shadow mode). wlState/wlRefused are core-1 state, so the report reads them the
+  // same way it reads the run fields: through this snapshot, under the same lock.
+  float    learnK0[NUM_COLUMNS], learnK[NUM_COLUMNS], learnKraw[NUM_COLUMNS], learnWouldL[NUM_COLUMNS];
+  float    plannedL[NUM_COLUMNS];   // litres the NEXT run on this column will actually deliver (runLiters)
+  int8_t   learnFc[NUM_COLUMNS];
+  uint16_t learnN[NUM_COLUMNS], learnRef[NUM_COLUMNS];
+  uint8_t  learnWhy[NUM_COLUMNS];
+  float    learnSumVp[NUM_COLUMNS], learnSumPP[NUM_COLUMNS];   // the raw accumulators: the cloud copy is complete
+  bool     learnRestored[NUM_COLUMNS];
   float battV, battP, battI;   // battI added for the ACS758 ThingSpeak field (core-0 uploader)
   float battIsigned_;          // + = discharging (meaningful only with battFromIna_)
   bool  battIOk_, battFromIna_;              // a current sensor answered / the main INA226 is the source
@@ -1463,6 +1694,11 @@ struct TelemetrySnapshot {
   // than read from run.stage in the uploader: run[] is core-1 state and a char array read from
   // core 0 can tear -- the same cross-core mistake this snapshot exists to prevent.
   bool pumpTransfer, pumpBooster, pumpMixer;
+  // AC ON (25 Nov 2026, the owner: "detect if the relay of the AC pumps is on ... put the motor is now running"): the AC
+  // pump ESP2 really powered, from its PUMP,<p>,ON .. PUMP,OFF (levelWatch): the inverter relay on and, with the PZEM, its
+  // voltage confirmed. The stage flags above change 10-30 s earlier, while the servo moves and the inverter comes on.
+  uint8_t  acPump_;            // 0 = none, 1 = transfer, 2 = booster
+  uint32_t acOnForMs_;         // how long it has been on, at this snapshot (0 when none)
   float tankEC, tankPH;        // last mixing-tank chemistry from ESP2's TELE (-1 = never measured)
   // Live run progress, mirrored from RunUi so the dashboard can show a real progress bar instead of
   // just "a run is active". Copied under the spinlock (stage included) for the same tearing reason.
@@ -2439,6 +2675,9 @@ void esp1SelfResetOncePerDay(const char *reason);
 void rtcDeadRebootTick();
 void esp2SetPower(bool on, bool force = false);
 void esp2PowerTick();
+static void wlTick();                    // WATER LEARNING: the two-hour reading (water_learn.h)
+static void calibBootRestore();          // CALIBRATION BACKUP: restore from the SD card after a wiped flash
+static void calibRestoreTick();          // CALIBRATION BACKUP: the same, for a card that arrives after boot
 void dispatchPendingRun();
 void dispatchPendingExercise();
 void runUiBegin(int c, bool fert, float forceL = -1.0f, const float *forceDose = nullptr, uint8_t mask = 0);
@@ -2538,6 +2777,7 @@ void heartbeatTick();
 void nanoPaceTick();
 void deviceHealthTick();
 void netHealthTick();
+void linkRescueTick();
 void webManualTick();
 void webManualRevoke();
 static bool i2cPresent(uint8_t addr);
@@ -2578,6 +2818,9 @@ void logFlush(bool force);
  *  SETUP
  * ========================================================================== */
 void setup() {
+  // LINK FIX (20 Nov 2026): the two TLS record buffers, reserved before anything else takes heap (tls_pool.h). From
+  // here on a new Firebase connection never has to find two ~16.7 KB blocks in a fragmented heap.
+  const int tlsSlots = tlsPoolBegin();
   Serial.begin(DEBUG_BAUD);
   delay(50);
 
@@ -2603,7 +2846,19 @@ void setup() {
 
   pinMode(ESP2_PWR_PIN, OUTPUT);
   digitalWrite(ESP2_PWR_PIN, LOW);          // ESP2 powered off until STARTUP_SYNC
-  esp2Powered = false;                      // OFF-during-idle power model (sec.18.8)
+  esp2Powered = false;                      // KEPT with ESP2_ALWAYS_ON: an ESP1 reboot must leave the
+                                            // actuator bank dead until STARTUP_SYNC powers it deliberately
+
+  // Nano RESET (rung 3) parked released FIRST: until this runs GPIO32 is high-impedance and only the circuit's
+  // 10k gate pulldown keeps the Nano out of reset. Driving it LOW explicitly means the Nano is never held in
+  // reset for the length of an ESP1 boot, however the board is wired.
+  pinMode(NANO_RST_PIN, OUTPUT);
+  digitalWrite(NANO_RST_PIN, LOW);          // LOW = transistor off = the Nano's RESET floats up on its pull-up
+
+  // ESP2 EN parked RELEASED. Open-drain means HIGH is high-impedance, so ESP2's own pull-up holds it out of
+  // reset and ESP1 can never drive 3.3 V into a pin that is already pulled up.
+  pinMode(ESP2_EN_PIN, OUTPUT_OPEN_DRAIN);
+  digitalWrite(ESP2_EN_PIN, HIGH);
 
   pinMode(BTN_UP, INPUT_PULLUP);
   pinMode(BTN_DOWN, INPUT_PULLUP);
@@ -2659,6 +2914,9 @@ void setup() {
   prefs.begin("irrig", false);
   loadConfig();
   loadCal();                          // calibration constants (separate namespace, §A.5)
+  // The water calibration's SD backup (2 Dec 2026). After the NVS load and after SD.begin, so it can see both
+  // copies: it restores what an erase_flash took, and tops the card up with anything only the flash has.
+  calibBootRestore();
 
   // ---- UART links ----
   nanoSerial.begin(NANO_BAUD, SWSERIAL_8N1, NANO_RX_PIN, NANO_TX_PIN, false, NANO_RX_BUFFER, NANO_RX_ISR_BUFFER);
@@ -2694,6 +2952,9 @@ void setup() {
                     : "OTHER";
     logEvent("SYS", "BOOT", String("reason=") + why + "|rr=" + (int)rr);
     bootReasonStr = why; }                                // a string literal: safe to keep the pointer
+  // LINK FIX (20 Nov 2026): slots=2 means the TLS pool is in place; slots=0 means mbedTLS works exactly as on 18h.
+  logEvent("SYS", "TLS", String("POOL|slots=") + tlsSlots + "|bytes=" + (unsigned long)tlsPoolSlotBytes() +
+                         "|free=" + heap8Free() + "|blk=" + heap8Block());
 
   // ---- WiFi/ThingSpeak uplink task on core 0 (Part A) ----
   // Started after NVS load so creds are ready. Runs network I/O off the core-1 loop.
@@ -2704,6 +2965,12 @@ void setup() {
   fbCommandQueue = xQueueCreate(4, sizeof(FirebaseCommand));
   fbStatusQueue  = xQueueCreate(8, sizeof(FirebaseCommandStatus));
   if (!fbCommandQueue || !fbStatusQueue) Serial.println(F("[FIREBASE] command queues unavailable"));
+  otaReqQueue = xQueueCreate(1, sizeof(OtaRequest));   // CLOUD OTA: no queue -> FW_UPDATE is refused, nothing else changes
+  otaLogQueue = xQueueCreate(6, sizeof(OtaLogLine));
+  {   // CLOUD OTA: which app slot booted, and the version, on the SD card -- the first proof an update took
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    logEvent("SYS", "BOOT", String("FW|") + FW_VERSION + "|slot=" + (run ? run->label : "?"));
+  }
   // 28 KB: WebServer/scan/SD stream (portal) + mbedTLS handshake frames. Two TLS consumers now share
   // this task (Supabase daily CSV, Firebase every ~60 s) -- they serialize, but the deepest frame wins.
   // 24 KB (28 KB until 18 Nov 2026 h). Its deepest use, through TLS handshakes and the portal, was ~11.5 KB on 18 Nov
@@ -2756,7 +3023,10 @@ void loop() {
   g_lastStage = 'n'; nanoPaceTick();       // drive Nano ACTIVE/DAY/NIGHT/FAST interval (A2)
   g_lastStage = 'd'; deviceHealthTick();   // device-loss watchdog -> daily self-reset (Part C)
   g_lastStage = 'h'; netHealthTick();      // netTask liveness: core 0 has no task watchdog
+  linkRescueTick();                        // PLAN B: restart if Firebase has been unreachable 15 min while idle
   g_lastStage = 'w'; webManualTick();      // grant/expire the dashboard's manual-mode hold
+  g_lastStage = 'k'; wlTick();             // WATER LEARNING: a run's two-hour reading, then judge it
+  g_lastStage = 'k'; calibRestoreTick();   // CALIBRATION BACKUP: a card that arrived after boot (bounded)
   g_lastStage = 'w'; telemetryCollect();   // snapshot for the WiFi/ThingSpeak uplink task (Part A)
   g_lastStage = 'U'; summaryTick();        // incremental SD parse for SUMMARY (bounded)
 
@@ -2820,6 +3090,15 @@ void loop() {
   // down the flush will never happen, and the NVS "rbcmd" guard is what stops the loop then.
   // Core 0 consumed the reboot-guard id; erase the NVS key here (all NVS writes stay on core 1).
   if (fbSkipCmdClear) { fbSkipCmdClear = false; prefs.remove("rbcmd"); }
+  // CLOUD OTA (3 Dec 2026): an update is committed -- the next boot runs it. Restart through the remote-reboot path just
+  // below (it waits for the "completed" status to reach Firebase), but only once nothing is running: a forced run an
+  // operator started during the download finishes first. The new image refuses the same FW_UPDATE as ALREADY_RUNNING,
+  // so even a status that never landed cannot install it a second time.
+  if (otaRebootReq && !rebootReqMs && rebootBusyReason() == NULL && uiMode == UI_DATA && !webManualHeld()) {
+    otaRebootReq = false;
+    logEvent("ESP1", "OTA", "INSTALLED|REBOOTING");
+    rebootReqMs = millis();
+  }
   if (rebootReqMs) {
     bool flushed = (fbStatusQueue == NULL) || (uxQueueMessagesWaiting(fbStatusQueue) == 0);
     if (flushed || millis() - rebootReqMs > REBOOT_FLUSH_WAIT_MS) {
@@ -3098,6 +3377,20 @@ void loadConfig() {
     // Own Soil start / Too wet (18 Nov 2026). Absent on older NVS: -1, the defaults -- exactly the old behaviour.
     colSoilStart[c] = (int8_t)clampi(prefs.getChar((String(key) + "ss").c_str(), -1), -1, 100);
     colSoilWet[c]   = (int8_t)clampi(prefs.getChar((String(key) + "sw").c_str(), -1), -1, 100);
+    /* Water learning (2 Dec 2026). The hand calibration is compiled for now and only READ here, so a later setter
+     * (website or SMS) can write the same keys without this changing. The accumulated estimate is restored so a
+     * reboot does not throw away a week of samples -- but only if it is still a sane pair of numbers: NVS giving
+     * back a NaN would otherwise poison every later k, and wlStateOk() is what the host tests check. */
+    colK0[c]    = prefs.getFloat((String(key) + "k0").c_str(), colK0[c]);
+    colFcPct[c] = (int8_t)clampi(prefs.getChar((String(key) + "fc").c_str(), colFcPct[c]), -1, 100);
+    wlReset(wlState[c]);
+    wlState[c].sVp = prefs.getFloat((String(key)  + "wv").c_str(), 0.0f);
+    wlState[c].sPP = prefs.getFloat((String(key)  + "wq").c_str(), 0.0f);
+    wlState[c].n   = prefs.getUShort((String(key) + "wn").c_str(), 0);
+    if (!wlStateOk(wlState[c])) wlReset(wlState[c]);   // unusable stored state -> start again, never learn from it
+    wlAvgReset(wlAvgCol[c]);
+    wlPreMoist[c] = -1;
+    wlPendClear(wlPend[c]);
   }
   // global thresholds (settable on-device, sec.10.10.1)
   soilStartPct = prefs.getInt("sstart", soilStartPct);
@@ -3140,10 +3433,15 @@ void loadConfig() {
   fbLogLast = prefs.getLong("fblogl", 0);           // ... to Firebase (2026-11-17)
   fbUrl    = prefs.getString("fburl", "");          // Firebase RTDB base URL (NVS-only, like the Supabase creds)
   firebaseEnabled = prefs.getBool("fben", true);    // master switch; URL still has to be set for it to run
-  fbEmail    = prefs.getString("fbmail", "");       // device-account creds (NVS-only, never in tracked source)
-  fbPassword = prefs.getString("fbpass", "");       // wiped once a refresh token exists
-  fbApiKey   = prefs.getString("fbkey",  "");       // Firebase Web API key
-  fbRefresh  = prefs.getString("fbref",  "");       // long-lived; this is what keeps us signed in
+  // Device-account creds (NVS-only, never in tracked source), one set per slot (fb_slots.h). Slot 1's keys are the
+  // original fbmail / fbpass / fbref, so a board flashed with this firmware keeps its account; slots 2-3 start empty.
+  // The password can be wiped once a refresh token exists; the refresh token is what keeps a slot signed in.
+  for (uint8_t s = 0; s < FB_SLOTS; s++) {
+    fbSlotMail[s] = prefs.getString(FB_SLOT_KEY_MAIL[s], "");
+    fbSlotPass[s] = prefs.getString(FB_SLOT_KEY_PASS[s], "");
+    fbSlotRef[s]  = prefs.getString(FB_SLOT_KEY_REF[s],  "");
+  }
+  fbApiKey   = prefs.getString("fbkey",  "");       // Firebase Web API key (the project's, shared by every slot)
   fbPinCa    = prefs.getBool("fbpin", true);        // cert validation on by default
 }
 /* =============================================================================
@@ -3370,13 +3668,25 @@ void saveFb() {
 // needed until the first successful sign-in and can then be wiped (FBASE,SIGNOUT / portal Forget).
 // The ID token is deliberately NOT persisted -- it expires in an hour and is cheap to re-mint.
 void saveFbAuth() {
-  String e, p, k, r;
+  String e[FB_SLOTS], p[FB_SLOTS], r[FB_SLOTS], k;
   xSemaphoreTake(netMux, portMAX_DELAY);
-  e = fbEmail; p = fbPassword; k = fbApiKey; r = fbRefresh;
+  for (uint8_t s = 0; s < FB_SLOTS; s++) { e[s] = fbSlotMail[s]; p[s] = fbSlotPass[s]; r[s] = fbSlotRef[s]; }
+  k = fbApiKey;
   xSemaphoreGive(netMux);
-  prefs.putString("fbmail", e); prefs.putString("fbpass", p);
-  prefs.putString("fbkey",  k); prefs.putString("fbref",  r);
+  for (uint8_t s = 0; s < FB_SLOTS; s++) {             // all three: a refresh token minted on slot 2 must survive a reboot
+    prefs.putString(FB_SLOT_KEY_MAIL[s], e[s]); prefs.putString(FB_SLOT_KEY_PASS[s], p[s]);
+    prefs.putString(FB_SLOT_KEY_REF[s],  r[s]);
+  }
+  prefs.putString("fbkey",  k);
   prefs.putBool("fbpin", fbPinCa);
+}
+static bool fbAnySlotUsable() {
+  bool any = false;
+  xSemaphoreTake(netMux, portMAX_DELAY);
+  for (uint8_t s = 0; s < FB_SLOTS; s++)
+    if (fbSlotUsable(fbSlotMail[s].length() > 0, fbSlotPass[s].length() > 0, fbSlotRef[s].length() > 0)) any = true;
+  xSemaphoreGive(netMux);
+  return any;
 }
 // Copy the cred Strings under netMux (the core-0 portal may write them), then write NVS from the locals
 // so the putString can't torn-read a String mid-write.
@@ -3418,6 +3728,179 @@ void saveColEnable(int c) {
   snprintf(key, sizeof(key), "c%d", c);
   prefs.putBool((String(key) + "en").c_str(), COLUMN_ENABLED[c]);
 }
+// The learner's running estimate (2 Dec 2026, water_learn.h). Written only after a sample is ACCEPTED, so the
+// flash sees at most one small write per column per run -- and a reboot keeps the week's learning.
+void saveColumnLearn(int c) {
+  char key[8];
+  snprintf(key, sizeof(key), "c%d", c);
+  prefs.putFloat((String(key)  + "wv").c_str(), wlState[c].sVp);
+  prefs.putFloat((String(key)  + "wq").c_str(), wlState[c].sPP);
+  prefs.putUShort((String(key) + "wn").c_str(), wlState[c].n);
+}
+
+/* ---- Calibration backup to the SD card (2 Dec 2026, include/calib_store.h) ---------------------------------
+ * A column's water calibration costs a morning of measurement and then a week of the rig's own learning, and all
+ * of it lives in NVS -- which `esptool erase_flash` wipes without warning. So every change is also appended to
+ * /CALIB.CSV on the card, which erase_flash does not touch and which needs no network. The format, its checksum
+ * and the "which copy wins" rule are in the header, with host tests (test/test_calib_store); what is here is the
+ * file handling. The third copy is Firebase: the report already carries every field, so the cloud always holds a
+ * current copy -- but the rules give the device uid .write on irrigation/live and NOT .read, so the rig cannot
+ * restore from it by itself. The card is the automatic path; the cloud copy is for a person to read back. */
+
+// This column's calibration as it stands right now.
+static CalibRecord calibNow(int c) {
+  CalibRecord r;
+  calibClear(r);
+  if (c < 0 || c >= NUM_COLUMNS) return r;
+  r.tag   = COL_TAG[c];
+  r.k0    = colK0[c];
+  r.fcPct = colFcPct[c];
+  r.sVp   = wlState[c].sVp;
+  r.sPP   = wlState[c].sPP;
+  r.n     = wlState[c].n;
+  // 0 when the day is not known yet: a boot-time write runs before the log day is set, which is fine -- the day
+  // is a note for the operator reading the card, and calibChoose() never looks at it.
+  r.day   = (rtcOk && currentDayStamp > 0) ? (uint32_t)currentDayStamp : 0;
+  return r;
+}
+
+/* Append one record. APPEND-ONLY on purpose: rewriting one small file in place means a power cut partway through
+ * destroys the only copy, while an append can only damage the last line -- which then fails its checksum and is
+ * skipped, leaving the record before it intact. A column with no k0 writes nothing (calibFormat refuses it), so a
+ * blank rig can never lay a zero-calibration record over a good one. */
+static bool calibAppend(int c) {
+  if (c < 0 || c >= NUM_COLUMNS || !sdOk) return false;
+  char line[CALIB_LINE_MAX];
+  size_t len = calibFormat(line, sizeof(line), calibNow(c));
+  if (!len) return false;                      // nothing worth saving yet, or it failed its own validation
+  if (!sdTake(200)) return false;              // the portal holds the card: the next accepted sample writes again
+  File f = SD.open(CALIB_PATH, FILE_APPEND);
+  bool ok = false;
+  if (f) { ok = (f.print(line) == len) && (f.print("\n") == 1); f.close(); }
+  sdGive();
+  if (!ok) logEvent("ESP1", "CALIB", String("SD_WRITE_FAILED|COL_") + COL_TAG[c]);
+  return ok;
+}
+
+// Read the journal once, keeping the LAST valid record for each column. One line at a time: the file is never
+// held in RAM, and a card with years of history costs nothing but the read.
+static void calibReadCard(CalibRecord out[NUM_COLUMNS], bool found[NUM_COLUMNS]) {
+  for (int c = 0; c < NUM_COLUMNS; c++) { calibClear(out[c]); found[c] = false; }
+  if (!sdOk) return;
+  if (!sdTake(400)) return;
+  File f = SD.open(CALIB_PATH, FILE_READ);
+  if (f) {
+    char line[CALIB_LINE_MAX];
+    uint32_t lines = 0;
+    size_t   lastPos = (size_t)-1;
+    while (f.available() && lines < CALIB_MAX_LINES) {
+      // A card that reports bytes it cannot actually deliver would otherwise spin here for ever. This runs in
+      // setup(), before the task watchdog is armed, so nothing else would ever cut the boot short -- the loop has
+      // to be the thing that gives up. Two guards: the file position must advance, and the line count is capped.
+      size_t pos = f.position();
+      if (pos == lastPos) break;
+      lastPos = pos;
+      size_t len = f.readBytesUntil('\n', line, sizeof(line) - 1);
+      line[len] = 0;
+      if (len && line[len - 1] == '\r') line[len - 1] = 0;
+      for (int c = 0; c < NUM_COLUMNS; c++) calibScanLine(line, COL_TAG[c], out[c], found[c]);
+      lines++;
+    }
+    if (lines >= CALIB_MAX_LINES)
+      logEvent("ESP1", "CALIB", String("JOURNAL_TRUNCATED_READ|lines=") + String(lines));
+    f.close();
+  }
+  sdGive();
+}
+
+/* At boot, straight after the NVS load: restore whatever the flash has lost, and make sure the card holds a copy
+ * of whatever the flash still has. calibChoose() decides -- the flash wins whenever it carries a calibration, and
+ * the card is used only when the flash is blank, which is precisely the erase_flash case and the only one where
+ * restoring is both safe and needed. Every restore is logged AND reported (learnRestored), because a calibration
+ * appearing out of nowhere must never pass unnoticed. */
+static void calibBootRestore() {
+  CalibRecord card[NUM_COLUMNS];
+  bool have[NUM_COLUMNS];
+  calibReadCard(card, have);
+  CalibRecord blank;
+  calibClear(blank);
+  for (int c = 0; c < NUM_COLUMNS; c++) {
+    CalibRecord nvs  = calibNow(c);
+    CalibRecord from = have[c] ? card[c] : blank;
+    switch (calibChoose(nvs, from)) {
+      case CALIB_KEEP_NVS:
+        // The flash is authoritative. Write it to the card if the card does not already hold exactly this -- after
+        // a fresh calibration the journal is empty until the first accepted sample, which could be days away, and
+        // that gap is the window in which a wipe would still cost the whole morning's work.
+        if (!have[c] || !calibSameStored(card[c], nvs)) calibAppend(c);
+        break;
+      case CALIB_RESTORE: {
+        colK0[c]       = from.k0;
+        colFcPct[c]    = (int8_t)from.fcPct;
+        wlState[c].sVp = from.sVp;
+        wlState[c].sPP = from.sPP;
+        wlState[c].n   = from.n;
+        wlRestored[c]  = true;
+        char key[8];
+        snprintf(key, sizeof(key), "c%d", c);
+        prefs.putFloat((String(key) + "k0").c_str(), colK0[c]);     // back into flash, so the next boot is normal
+        prefs.putChar((String(key) + "fc").c_str(), colFcPct[c]);
+        saveColumnLearn(c);
+        logEvent("ESP1", "CALIB", String("RESTORED|COL_") + COL_TAG[c] + "|k0=" + String(colK0[c], 3)
+                                  + "|fc=" + String((int)colFcPct[c]) + "|n=" + String(wlState[c].n)
+                                  + "|from_day=" + String(from.day));
+        break;
+      }
+      case CALIB_NOTHING:
+      default:
+        break;
+    }
+  }
+}
+/* A card that arrives AFTER boot (2 Dec 2026 audit).
+ *
+ * calibBootRestore() runs once, in setup(). If the card is out at that moment -- and at the desk, with the board
+ * unplugged and the log being read on a PC, it very easily is -- a wiped flash is never restored, and the owner is
+ * given no sign of it: the rig simply comes up uncalibrated and dormant. Worse, sdOk is latched false for the whole
+ * session. logFlush() owns the only SD.begin() retry in the firmware and returns before reaching it while sdOk is
+ * false, so nothing ever looks for the card again until the next reboot.
+ *
+ * So look again, under four guards that keep this out of the way of a working rig:
+ *   - only while some column still has no k0. That is the ONLY state a restore can change, because calibChoose()
+ *     returns CALIB_KEEP_NVS the moment the flash holds a calibration -- which makes this tick idempotent, and is
+ *     why re-running the whole boot restore from the loop is safe rather than merely convenient.
+ *   - only in IDLE_STATE, so the SPI bus and the card are never taken mid-run or mid-test.
+ *   - every 5 minutes, and at most 12 times. An hour of looking, then it stops for good: a rig that is genuinely
+ *     uncalibrated with no card must not pay for a mount attempt for ever.
+ *   - the mount attempt happens only when sdOk is already false, and holds sdMux while it runs.
+ * A restore found this way is logged and reported (learnRestored) exactly as a boot-time one is. */
+#define CALIB_RETRY_MS  300000UL
+#define CALIB_RETRY_MAX 12
+
+static uint32_t calibRetryAtMs = 0;
+static uint8_t  calibRetriesLeft = CALIB_RETRY_MAX;
+
+static void calibRestoreTick() {
+  if (!calibRetriesLeft) return;
+  bool blank = false;
+  for (int c = 0; c < NUM_COLUMNS; c++) if (!(colK0[c] > 0.0f)) blank = true;
+  if (!blank) { calibRetriesLeft = 0; return; }       // every column calibrated: nothing left for this to do, ever
+  if (sysState != IDLE_STATE) return;
+  if (calibRetryAtMs && (int32_t)(millis() - calibRetryAtMs) < (int32_t)CALIB_RETRY_MS) return;
+  calibRetryAtMs = millis() ? millis() : 1;
+  calibRetriesLeft--;
+
+  if (!sdOk) {
+    // The one place other than logFlush that will re-mount. Bounded by the retry count above.
+    if (!sdTake(200)) return;
+    sdOk = SD.begin(SD_CS);
+    sdGive();
+    if (!sdOk) return;
+    logEvent("ESP1", "CALIB", "CARD_FOUND_LATE|looking_for_a_backup");
+  }
+  calibBootRestore();
+}
+
 // Operation + day plan (2026-11-18, run_plan.h).
 void saveColumnPlan(int c) {
   char key[8];
@@ -3580,6 +4063,7 @@ void pollNano() {
         if (clean) {
           garbageCount = 0;
           nanoResetReqInFlight = false;   // valid data resumed: software reset path is clear again
+          nanoHwResetInFlight = false;    // ...and so is the hardware rung (2 Dec 2026)
           nanoSilent = false;             // fresh data clears the silence one-shot
         } else {
           if (garbageCount < 255) garbageCount++;
@@ -3641,6 +4125,9 @@ static SoilBlend soilRecompute(int c) {
   SoilBlend why = SB_CAP_ONLY;
   int npk = npkMoistPct(c);                    // sampled ONCE: the log must report the value actually used
   sensor.soil[c] = soilCombine(c, sensor.rawSoil[c][0], sensor.rawSoil[c][1], npk, &why);
+  // Feed the learner's rolling mean (2 Dec 2026). Every blended reading, so the before/after figures a sample is
+  // judged on are means over minutes rather than single readings -- k divides BY that rise, so its noise matters.
+  wlAvgAdd(wlAvgCol[c], sensor.soil[c], millis());
   // Log only the exceptional outcomes, and only on a CHANGE of outcome: these fire per packet, and a
   // permanently-diverged probe would otherwise fill the SD card and the 12-slot web ring.
   static SoilBlend last[NUM_COLUMNS] = { SB_CAP_ONLY, SB_CAP_ONLY, SB_CAP_ONLY };
@@ -3652,6 +4139,126 @@ static SoilBlend soilRecompute(int c) {
       logEvent("NANO", "SOIL_FALLBACK", String("NPK_ONLY|") + COL_TAG[c]);
   }
   return why;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ *  WATER LEARNING, the three places it touches a run (2 Dec 2026). All core 1; the report reads the telemetry
+ *  snapshot, never this state. Policy lives in include/water_learn.h and is tested on a PC
+ *  (test/test_water_learn), so what remains here is only the plumbing: when to capture, when to judge.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+// A run is starting on these columns: note where they stood, and spoil any sample still waiting on them -- more
+// water is about to arrive, so its two-hour rise would belong to two runs at once (WL_REJ_DISTURBED).
+static void wlRunStarting(uint8_t mask) {
+  for (int i = 0; i < NUM_COLUMNS; i++) {
+    if (!(mask & (1 << i))) continue;
+    wlPendSpoil(wlPend[i]);
+    wlPreMoist[i] = (int16_t)wlAvgMean(wlAvgCol[i]);
+  }
+}
+
+// A run has finished: everything the sample needs that is only knowable NOW is captured, and the two-hour clock
+// starts. `metered` is false when ESP2 reported the litres as TIMED (",EST") -- a pump-rate guess cannot calibrate.
+static void wlRunFinished(int c, float liters, bool metered, bool multiCol) {
+  if (c < 0 || c >= NUM_COLUMNS) return;
+  if (wlPendArm(wlPend[c], liters, metered, multiCol, (int)wlPreMoist[c], millis())) {
+    wlRefused[c]++;                            // an earlier sample was still waiting: it cannot be salvaged
+    wlLastWhy[c] = (uint8_t)WL_REJ_DISTURBED;
+  }
+}
+
+/* Water can reach a column with no work order behind it: a dashboard TEST_PULSE or a hold-to-run press opens that
+ * column's valve together with the booster (rows 17-19, the firmware's own push-to-column combos). A sample
+ * waiting on that column would count those litres into its two-hour rise while its own V stayed the same, so the
+ * estimate would come out LOW and the column would afterwards be under-watered. Spoil it exactly as a second run
+ * does, so the report says WL_REJ_DISTURBED rather than quietly folding in a corrupted sample. */
+static void wlPulseStarting(int row) {
+  if (row < 17 || row > 19) return;        // 16 fills the tank; 20-22 are servo/mixer; the rest are dose pumps
+  int c = row - 17;                        // the same row->column mapping both pulse callers already use
+  if (c >= 0 && c < NUM_COLUMNS) wlPendSpoil(wlPend[c]);
+}
+
+/* The two-hour reading: the only place the estimate ever changes. Wrap-safe (a signed difference), so the 49.7-day
+ * millis() rollover cannot make a pending sample either fire early or hang for ever. */
+static void wlTick() {
+  uint32_t now = millis();
+  for (int c = 0; c < NUM_COLUMNS; c++) {
+    WlPending &p = wlPend[c];
+    if (!wlPendDue(p, now)) continue;
+    p.armed = false;
+    int after = wlAvgMean(wlAvgCol[c]);
+    WlVerdict v = wlOffer(wlState[c], p.litres, p.metered, p.multiCol, p.disturbed,
+                          (int)p.pBefore, after, (int)colFcPct[c], colK0[c]);
+    wlLastWhy[c] = (uint8_t)v;
+    if (v == WL_OK) {
+      saveColumnLearn(c);
+      calibAppend(c);                          // and to the card, which an erase_flash cannot reach
+      int rise = after - (int)p.pBefore;
+      logEvent("ESP1", "WLEARN", String("COL_") + COL_TAG[c] + "|OK|V=" + String(p.litres, 2)
+                                 + "|p=" + String((int)p.pBefore) + "->" + String(after)
+                                 + "|kObs=" + String(p.litres / (float)rise, 3)
+                                 + "|k=" + String(wlK(wlState[c], colK0[c]), 3)
+                                 + "|n=" + String(wlState[c].n));
+    } else {
+      wlRefused[c]++;
+      // An uncalibrated column refuses every sample for the same reason for ever: say so once, not once a day.
+      static bool noCalSaid[NUM_COLUMNS] = { false, false, false };
+      if (v == WL_REJ_NO_CAL && noCalSaid[c]) continue;
+      if (v == WL_REJ_NO_CAL) noCalSaid[c] = true;
+      logEvent("ESP1", "WLEARN", String("COL_") + COL_TAG[c] + "|SKIP|why=" + String((int)v)
+                                 + "|V=" + String(p.litres, 2)
+                                 + "|p=" + String((int)p.pBefore) + "->" + String(after));
+    }
+  }
+}
+
+/* =====================================================================================================================
+ *  HOW MANY LITRES THIS RUN DELIVERS   (3 Dec 2026 -- the owner: "Raise it")
+ *
+ *  THE ONE function that answers it. Four places need the same number and three of them feed the nutrient dose:
+ *  runUiBegin()'s budget, calcDose()'s batch volume V, sendWorkOrder()'s BATCHV on the wire, and the WATER,<L> token
+ *  that tells ESP2 what to deliver. If any two disagree the batch is dosed for one volume and filled to another,
+ *  diluting the nutrients by exactly the difference -- silently, because every stage still reports success. So they
+ *  all come here.
+ *
+ *  Order of authority:
+ *    1. A FORCE run's operator-chosen litres. Never overridden -- the operator asked for a number.
+ *    2. The run already in progress (run.waterTgt). Decided once at runUiBegin and then reused, exactly as the
+ *       doses are, so that a moisture reading changing mid-run cannot move the target under the work order.
+ *    3. The learner: k x (p_FC - WL_AIM_BELOW_FC_PCT - p), clipped to the rig's limits.
+ *    4. WATER_BUDGET_L[c] -- the compiled fallback, whenever the learner cannot answer.
+ *
+ *  THE FALLBACK IS THE SAFETY PROPERTY. wlTargetL returns 0 for an uncalibrated column (k0 = 0), an out-of-range
+ *  field capacity, or a column with no usable moisture reading. Every one of those lands on WATER_BUDGET_L, which is
+ *  what the rig does today -- so raising WATER_LEARN_ACTS changes NOTHING until k0 and p_FC are actually measured per
+ *  column, and a probe dying later puts that column straight back on the fixed budget rather than on a guess.
+ * ================================================================================================================== */
+float runLiters(int c) {
+  if (c < 0 || c >= NUM_COLUMNS) return 0.0f;
+  const float fixedL = WATER_BUDGET_L[c];
+#if WATER_LEARN_ACTS
+  /* wlK() hands back k0 until WL_MIN_SAMPLES samples are in, so a freshly hand-calibrated column is already
+   * watered in proportion to its moisture -- the week of learning then refines k, it is not a precondition. */
+  const float want = wlTargetL(wlK(wlState[c], colK0[c]), sensor.soil[c], (int)colFcPct[c]);
+  if (!(want > 0.0f)) return fixedL;                 // the learner has no opinion: keep doing what we do today
+  const float ceilL    = mixCapLiters() - 0.5f;      // the mixing tank, less the floor it must not draw into
+  const float fertMinL = MIXING_TANK_SAFE_MIN / (1.0f - FLUSH_PCT / 100.0f);
+  float L = wlClipL(want, ceilL, fertMinL, WL_MIN_USEFUL_L, false, nullptr);
+  /* Clipped to nothing means the column is within WL_MIN_USEFUL_L of where we aim. The decision to water was
+   * already taken upstream (controlTick refuses a column that is not below its start threshold), so the answer
+   * here is the smallest run worth making, not zero and not the whole fixed budget. */
+  if (!(L > 0.0f)) L = WL_MIN_USEFUL_L;
+  return L;
+#else
+  return fixedL;
+#endif
+}
+
+/* The same number, but stable for the length of a run: once runUiBegin has set run.waterTgt, every later caller must
+ * see that, not a fresh reading. Mirrors how run.doseTgt is reused by sendWorkOrder. */
+static float runLitersFor(int c) {
+  if (run.ok && run.col == c && run.waterTgt > 0.0f) return run.waterTgt;
+  return runLiters(c);
 }
 
 // Returns true if packet is clean+plausible (and applies it); false = garbage.
@@ -3948,37 +4555,75 @@ bool classifyAndApply(const String &payload, const String &raw) {
   return false;   // unrecognized command / wrong field count = Tier 1 garbage
 }
 
+// Rung 3's pulse (2 Dec 2026). HIGH drives the low-side transistor, which pulls the Nano's RESET to ground.
+// The 10 ms hold is the usual DTR-style pulse (the ATmega needs >2.5 us); it is the only blocking wait on this
+// path and it happens at most NANO_HW_RESET_MAX_PER_DAY times a day, far less than one LCD refresh costs.
+static void nanoHwResetPulse() {
+  digitalWrite(NANO_RST_PIN, HIGH);
+  delay(NANO_HW_RESET_PULSE_MS);
+  digitalWrite(NANO_RST_PIN, LOW);
+}
+
 void escalateNanoRecovery() {
-  // 2-LAYER LADDER (sec.18.9.5): the Nano hardware-reset layer was REMOVED when PCF8575 P17 was
-  // repurposed to the master actuator-power cutoff (sec.19.4.8) -- the Nano RESET pin is no longer
-  // driven. Recovery is now (1) the Nano's own internal WDT and (2) the software RESET_REQ below.
-  // Layer 2: software RESET_REQ (sec.18.9.5.0.2)
-  // Not while an AC pump runs or its selector is being moved: a reset blinds the overflow watch for the
-  // Nano's ~2 s boot (ESP2 would then hold a fill as LEVEL_BLIND) and drops a servo move half-way. The
+  // 3-LAYER LADDER (sec.18.9.5, rung 3 restored 2 Dec 2026). (1) the Nano's own WDT, (2) the software
+  // RESET_REQ, (3) a real RESET pulse on NANO_RST_PIN. Rung 3 was removed when PCF8575 P17 was repurposed to
+  // the master actuator cutoff (sec.19.4.8) and the old P17 -> transistor -> RESET path stopped being driven;
+  // it is back on ESP1's own GPIO32 instead, because a Nano that is alive but talking nonsense can be fixed
+  // by nothing else -- its WDT sees a running loop, and RESET_REQ arrives on the very UART that is garbled.
+  // The decision is pure and unit-tested: include/nano_reset.h, test/test_nano_reset.
+  //
+  // Neither reset runs while an AC pump runs or its selector is moving: a reset blinds the overflow watch for
+  // the Nano's ~2 s boot (ESP2 would then hold a fill as LEVEL_BLIND) and drops a servo move half-way. The
   // Nano never moves the servo at boot, so this is about the level watch, not the switch. Run it after.
-  if (!nanoResetReqInFlight && (levelRelayActive() || servoReqActive)) {
-    if (!nanoResetDeferred) logEvent("ESP1", "RESET", "NANO|RESET_REQ|DEFERRED_PUMP_RUNNING");
-    nanoResetDeferred = true;
-    garbageCount = 0;
-    return;
-  }
-  if (!nanoResetReqInFlight) {
-    sendNanoCommand("RESET_REQ");
-    nanoResetReqInFlight = true;
-    nanoResetReqMs = millis();
-    nanoResetsToday++;
-    logEvent("ESP1", "RESET", "NANO|RESET_REQ|GARBAGE5");
-    raiseFault('W', "NANO_RESET", "SOFT");
-    garbageCount = 0;
-    return;
-  }
-  // No further automatic reset: if RESET_REQ does not restore valid data, ESP1 logs/alerts once
-  // and keeps operating on the most recent valid data (deliberate reduction, sec.18.9.5.1).
-  if (millis() - nanoResetReqMs > 10000) {   // software path didn't restore valid data
-    logEvent("ESP1", "RESET", "NANO|RESET_REQ_FAILED|LAST_VALID");
-    raiseFault('M', "NANO_GARBAGE", "PERSIST");
-    nanoResetReqInFlight = false;
-    garbageCount = 0;
+  const bool busy = levelRelayActive() || servoReqActive;
+  switch (nanoRecoveryNext(nanoResetReqInFlight, nanoHwResetInFlight, busy,
+                           millis() - nanoResetReqMs, millis() - nanoHwResetMs,
+                           10000UL, NANO_HW_RESET_SETTLE_MS,
+                           nanoHwResetsToday, NANO_HW_RESET_MAX_PER_DAY)) {
+
+    case NANO_REC_WAIT:
+      return;                                  // a rung is in flight; its verdict is not due yet
+
+    case NANO_REC_DEFER:
+      if (!nanoResetDeferred) logEvent("ESP1", "RESET", "NANO|RESET|DEFERRED_PUMP_RUNNING");
+      nanoResetDeferred = true;
+      garbageCount = 0;
+      return;
+
+    case NANO_REC_SOFT:                        // rung 2 (sec.18.9.5.0.2)
+      sendNanoCommand("RESET_REQ");
+      nanoResetReqInFlight = true;
+      nanoResetReqMs = nzMs(millis());
+      nanoResetsToday++;
+      logEvent("ESP1", "RESET", "NANO|RESET_REQ|GARBAGE5");
+      raiseFault('W', "NANO_RESET", "SOFT");
+      garbageCount = 0;
+      return;
+
+    case NANO_REC_HARD:                        // rung 3: the pulse RESET_REQ could not achieve
+      nanoHwResetPulse();
+      nanoHwResetInFlight = true;
+      nanoHwResetMs = nzMs(millis());
+      nanoHwResetsToday++;
+      nanoResetsToday++;                       // it is still a reset of the sensor board, for the daily report
+      nanoResetReqInFlight = false;            // the soft rung is finished with, win or lose
+      { char d[48];
+        snprintf(d, sizeof(d), "NANO|HW_RESET|GPIO%u|n=%u", (unsigned)NANO_RST_PIN, (unsigned)nanoHwResetsToday);
+        logEvent("ESP1", "RESET", d); }
+      raiseFault('W', "NANO_RESET", "HARD");
+      garbageCount = 0;
+      return;
+
+    case NANO_REC_GIVE_UP:
+      // Out of rungs, or over the daily cap. As before (sec.18.9.5.1) ESP1 logs/alerts and keeps operating on
+      // the most recent valid data rather than resetting the sensor board round and round.
+      logEvent("ESP1", "RESET", nanoHwResetInFlight ? "NANO|HW_RESET_FAILED|LAST_VALID"
+                                                    : "NANO|RESET_FAILED|LAST_VALID");
+      raiseFault('M', "NANO_GARBAGE", "PERSIST");
+      nanoResetReqInFlight = false;
+      nanoHwResetInFlight = false;
+      garbageCount = 0;
+      return;
   }
 }
 
@@ -4116,7 +4761,7 @@ void pollESP2() {
       // Tell the dashboard too, or a web-initiated FORCE_RUN sits on "accepted" for good.
       if (forceCmdId[0]) firebaseQueueStatus(forceCmdId, "failed", "ESP2 never acknowledged the work order");
       forceCmdId[0] = '\0'; forceMask = 0;   // a later stray DONE must not be attributed to this run
-      esp2SoftResetTried = false;            // fresh ladder: soft reset (RESET_SELF) before power-cycle
+      esp2SoftResetTried = false; esp2EnResetTried = false;   // fresh ladder: RESET_SELF -> EN reset -> power-cycle
       setState(RECOVERY_STATE);              // RECOVERY_STATE tick owns the escalation now
     }
   }
@@ -4236,7 +4881,9 @@ void handleEsp2Response(const String &payload) {
     return;
   }
   if (resp == "READY") {
-    // ESP2 finished booting (OFF-during-idle model). Fire whatever was waiting on it.
+    // ESP2 finished booting. Since 2 Dec 2026 ESP2 is always powered, so a READY now means a RESET_SELF, an
+    // EN pulse, a power-cycle, ESP2's own idle self-heal or a glitch -- not a routine idle power-up.
+    // Fire whatever was waiting on it.
     logEvent("ESP2", "RESP", payload);
     levelWatchStop("ESP2_READY");                                // a fresh ESP2 has every output off
     esp2CommRecovered();                                         // any READY = link alive -> clear COMM_LOST latch
@@ -4270,7 +4917,7 @@ void handleEsp2Response(const String &payload) {
     // (Gated on READY, not esp2Available: ESP2 ACKs RESET_SELF before it reboots, sec.9.7.2.)
     if (esp2SoftResetTried && sysState == RECOVERY_STATE) {
       logEvent("ESP2", "RESP", "SOFT_RECOVERED");
-      esp2SoftResetTried = false;
+      esp2SoftResetTried = false; esp2EnResetTried = false;
       pendingRun.active = false; pendingRun.colIdx = -1;          // drop anything abandoned at failure
       pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false;
       firebaseRemoteExerciseDone("failed", "aborted by ESP2 recovery");
@@ -4586,6 +5233,10 @@ void handleEsp2Response(const String &payload) {
                                     + "|W=" + String(liters, 2) + (waterEstimated ? "|TIMED" : ""));
         }
         saveDayTotals();                           // so a restart later today keeps them (2026-11-06)
+        // WATER LEARNING (2 Dec 2026): this run is now a calibration sample in waiting. A multi-column forced run
+        // is marked as such -- its per-column split is plumbing resistance, not measurement, so it cannot teach us
+        // anything -- and so is a TIMED total, for the same reason.
+        wlRunFinished(c, liters, !waterEstimated, forceMask && __builtin_popcount(forceMask) > 1);
         if (forceCmdId[0]) {                       // report the run back to the dashboard
           firebaseQueueStatus(forceCmdId, "completed", (String("delivered ") + String(liters, 2) + " L").c_str());
           forceCmdId[0] = 0;
@@ -4760,7 +5411,7 @@ void handleEsp2Response(const String &payload) {
     // and let the still-due column re-run normally -- ESP2 will fill only the remaining liters.
     if (esp2Held && arg.startsWith("NOT_HELD")) {
       esp2Held = false; wo.active = false; wo.stage = WO_IDLE;
-      esp2SetPower(false);                       // nothing left to hold: back to OFF-during-idle
+      esp2SetPower(false);                       // nothing left to hold (a no-op under ESP2_ALWAYS_ON)
       lastHeldClearReason = "esp2_restarted";
       resumeAwaitingAck = false;
       // Same re-hold-guard reset cancelRun() and the normal DONE-success path already do -- this is
@@ -4783,7 +5434,7 @@ void handleEsp2Response(const String &payload) {
 // Open-loop gap dose (§3): see the forward-declared comment in the dosing tables block.
 void calcDose(int c, float mL[3], float ceilS[3]) {
   for (int i = 0; i < 3; i++) { mL[i] = 0; ceilS[i] = 0; }
-  float V = WATER_BUDGET_L[c] * (1.0f - FLUSH_PCT / 100.0f);   // planned batch volume this run (§1.1)
+  float V = runLitersFor(c) * (1.0f - FLUSH_PCT / 100.0f);     // planned batch volume this run (§1.1)
   if (V < MIXING_TANK_SAFE_MIN) {
     logEvent("ESP1", "DOSE", "BATCH_LOW|water-only");
     // This is a commissioning/constant-tuning question (WATER_BUDGET_L vs. FLUSH_PCT vs.
@@ -4854,6 +5505,12 @@ void sendWorkOrder(int c, bool fertigate) {
   String name = String("SEQ_") + (fertigate ? "FERTIGATION_" : "IRRIGATION_") + COL_TAG[c];
   String cmd = String(FRAME_START) + "," + name +
                ",FLUSH," + String((int)FLUSH_PCT);
+  /* WATER,<L>: the litres ESP2 must deliver. The scheduled path never sent this before -- ESP2 fell back to its
+   * own compiled WATER_BUDGET_L copy, which was right only because the two tables were identical. Now that the
+   * amount can differ per run it has to be on the wire, and sending it ALWAYS (not only when it differs) means
+   * the two boards can never disagree about a run. ESP2 parses it in its general token loop and caps it against
+   * its own tank, so an impossible value is refused there as well as here. */
+  cmd += ",WATER," + String(runLitersFor(c), 2);
   if (fertigate) {
     cmd += ",DOSE," + String(mL[0], 1) + "," + String(mL[1], 1) + "," + String(mL[2], 1);
     cmd += ",DCEIL," + String(ceilS[0], 0) + "," + String(ceilS[1], 0) + "," + String(ceilS[2], 0);  // 2x timed ceilings (s)
@@ -4861,7 +5518,7 @@ void sendWorkOrder(int c, bool fertigate) {
     // formula independently, and previously did so without the clamp, so a future WATER_BUDGET_L
     // raised past ~62.5L would size the nutrient dose for one (capped) volume while telling ESP2 to
     // target a larger (uncapped) one here, silently diluting the dose. Dormant today (5L << 50L).
-    float wireBatchV = WATER_BUDGET_L[c] * (1.0f - FLUSH_PCT / 100.0f);
+    float wireBatchV = runLitersFor(c) * (1.0f - FLUSH_PCT / 100.0f);
     if (wireBatchV > MIXING_TANK_MAX_VOLUME) wireBatchV = MIXING_TANK_MAX_VOLUME;
     cmd += ",BATCHV," + String(wireBatchV, 1);                                                        // planned batch L (§1.1)
     cmd += ",EC," + String(EC_MIN, 1) + "," + String(EC_MAX, 1);
@@ -5042,10 +5699,12 @@ void sendForceWorkOrder(uint8_t mask, float liters, const float doseMl[3], const
   setState(ACTIVE_STATE);
   runUiBegin(primary, fert, liters, doseMl, mask);   // force targets, NOT the scheduled budget; every column it waters
   esp2WarmupMs = millis();
-  // The FORCE gate requires the system to be idle, and idle means ESP2 is POWERED OFF
-  // (OFF-during-idle, sec.18.8) -- so this else branch is the normal case, not the exception.
-  // Parking in WO_PENDING and letting READY transmit is the same wait a scheduled run does via
-  // pendingRun; writing the frame here would push it into a UART nobody is listening on yet.
+  // Before 2 Dec 2026 the FORCE gate required an idle system, and idle meant ESP2 was POWERED OFF, so the
+  // else branch below was the normal case. Under ESP2_ALWAYS_ON it is the other way round: ESP2 is up and
+  // available, so a force run goes straight out and no longer waits for a boot. The else branch is kept for
+  // the cases that still exist -- a power-cycle or a reset rung in progress -- where parking in WO_PENDING and
+  // letting READY transmit is the same wait a scheduled run does via pendingRun; writing the frame then would
+  // push it into a UART nobody is listening on yet.
   if (esp2Available && esp2Powered) {
     wo.stage = WO_SENT; wo.sentMs = millis();
     esp2Serial.println(cmd);                         // already up -> send now
@@ -5101,10 +5760,11 @@ void runUiBegin(int c, bool fert, float forceL, const float *forceDose, uint8_t 
   memset(&run, 0, sizeof(run));
   run.fert = fert; run.col = c; run.ok = true;
   run.mask = mask ? mask : (uint8_t)(1 << c);
+  wlRunStarting(run.mask);          // WATER LEARNING: the "before" reading, and spoil anything still pending
   run.total = fert ? ((FLUSH_PCT > 0) ? 7 : 5) : 2;
   run.ord = 0;
   strncpy(run.stage, "Starting", sizeof(run.stage) - 1);
-  float budget = (forceL >= 0.0f) ? forceL : WATER_BUDGET_L[c];
+  float budget = (forceL >= 0.0f) ? forceL : runLiters(c);   // WATER LEARNING: decided ONCE, here, then reused
   run.waterTgt = budget;
   run.batchV   = budget * (1.0f - FLUSH_PCT / 100.0f);
   if (run.batchV > MIXING_TANK_MAX_VOLUME) run.batchV = MIXING_TANK_MAX_VOLUME;   // same ceiling calcDose() applies
@@ -5440,6 +6100,30 @@ void netHealthTick() {
   }
 }
 
+/* PLAN B (19 Nov 2026), include/link_rescue.h: netHealthTick() above only acts when netTask STALLS. On 18-19 Nov ESP1
+ * stayed cut off from Firebase without stalling: every new TLS session was skipped for want of memory (tlsSkips 7,900,
+ * largest block 16,372 B < FB_TLS_MIN_BLOCK). A restart gives the heap back. Only from an idle rig, as above, at most
+ * LR_MAX_IN_A_ROW times in a row without a success, then once every 6 h. */
+void linkRescueTick() {
+  if (!linkRescueDue()) return;                     // every 10 s
+  bool wanted;
+  // BUG FIX (23 Nov 2026): not while Wi-Fi is switched off (Settings > WiFi), has no network to join, or the setup portal
+  // has the radio -- that is no broken link, and restarting can't help (it restarted ESP1 3 times, then every 6 h, with
+  // Wi-Fi off). link_rescue.h also starts the 15 minutes again once it is wanted again, so ESP1 gets time to join the
+  // network first (a restart right after the portal closed could also beat the new Wi-Fi settings to NVS).
+  xSemaphoreTake(netMux, portMAX_DELAY);
+  wanted = firebaseEnabled && fbUrl.length() >= 8 && wifiEnabled && wifiSsid.length() > 0 && !portalActive;
+  xSemaphoreGive(netMux);
+  bool idle = sysState == IDLE_STATE && !wo.active && !pendingRun.active && !esp2Held && fcPhase == FP_NONE &&
+              uiMode == UI_DATA && !portalActive && !pendingExercise.active && puPhase == PU_NONE && !webManualHeld();
+  if (!linkRescueShouldRestart(idle, wanted)) return;
+  logEvent("ESP1", "RESET", String("SELF|LINK_RESCUE|no Firebase 15 min|in_a_row=") + linkRescueRestartsInARow() +
+                            "|blk=" + heap8Block() + "|free=" + heap8Free() + "|tlsSkips=" + fbTlsSkips);
+  logFlush(true);
+  delay(60);                                         // let the last UART/SD bytes drain
+  bswForgetPending(); ESP.restart();
+}
+
 /* ---- Dead-RTC daily reboot ------------------------------------------------ *
  * When the RTC is unreadable, tsString() stamps every row "0000-00-00 00:00:00" and logs land in
  * NODATE.CSV -- scheduling is dead too (controlTick bails on !rtcOk), so the rig silently does nothing.
@@ -5467,11 +6151,20 @@ void rtcDeadRebootTick() {
 // Returns whether it actually cycled ESP2 (false = suppressed by cooldown). esp2Escalate() uses this so
 // a suppressed call can never be miscounted as one of the ESP2_MAX_FAST_CYCLES attempts, and can never
 // leave sysState stranded in RECOVERY_STATE re-triggering the escalate-timeout branch on every loop tick.
+// Rung 2 of the ESP2 ladder (2 Dec 2026): a real reset, without dropping the actuator bank's supply.
+// ESP2 reboots, re-initialises the PCF8575 and re-emits READY,ESP2 -- which is how success is detected,
+// exactly as for RESET_SELF. Open-drain, so releasing is high-impedance rather than a 3.3 V drive.
+static void esp2EnResetPulse() {
+  digitalWrite(ESP2_EN_PIN, LOW);
+  delay(ESP2_EN_PULSE_MS);
+  digitalWrite(ESP2_EN_PIN, HIGH);
+}
+
 bool esp2PowerCycle() {
   if (millis() - lastRecoveryMs < RECOVERY_COOLDOWN_MS) return false;
   lastRecoveryMs = millis();
   esp2ReinitUart();                      // reset ESP1's UART too -- cycling ESP2 alone can't clear an ESP1 RX wedge
-  esp2SoftResetTried = false;            // power-cycle ends the ladder; a future episode soft-resets first
+  esp2SoftResetTried = false; esp2EnResetTried = false;   // power-cycle ends the ladder; a future episode restarts it
   esp2PowerCycles++;
   logEvent("ESP1", "RESET", "ESP2|HW|POWERCYCLE");
   digitalWrite(ESP2_PWR_PIN, LOW);
@@ -5534,7 +6227,9 @@ void esp2CommRetryTick() {
   esp2PowerCycle();                                    // -> STARTUP_SYNC; validate clears the latch
 }
 
-// Relay power control for ESP2 (OFF-during-idle model, sec.18.8). MINIMUM ON-TIME: a graceful off
+// Relay power control for ESP2. Under ESP2_ALWAYS_ON only a `force` call reaches the cut below, so the
+// minimum-on and battery-return waits now apply to the power-cycle rung rather than to routine idle offs.
+// (Historic, sec.18.8 OFF-during-idle model.) MINIMUM ON-TIME: a graceful off
 // (force=false) while ESP2 has been on < ESP2_MIN_ON_MS is DEFERRED (esp2PowerTick services it) so a
 // too-brief power-up can't cut ESP2 before it boots/ACKs/heartbeats. force=true cuts immediately (safety).
 // When cutting power, also drop esp2Available + any deferred arm so stale flags can't fire against a dead ESP2.
@@ -5548,6 +6243,12 @@ void esp2SetPower(bool on, bool force) {
     return;
   }
   if (!esp2Powered) { esp2OffPending = false; return; }
+#if ESP2_ALWAYS_ON
+  // ALWAYS ON (2 Dec 2026): an ordinary power-saving off is a no-op, so every "work finished, turn ESP2 off"
+  // call site keeps its shape and simply stops cutting. `force` is untouched: the E-stop and the frozen-ESP2
+  // backstop still drop GPIO4, and with it the PCF8575 and P17. See the ESP2 ALWAYS ON note above.
+  if (!force) { esp2OffPending = false; return; }
+#endif
   // ESP2 is holding the boards on the backup battery. Turning it off now is what would put them on the
   // flat main battery; backupTick decides when that is allowed. force (E-stop) still cuts.
   if (!force && backupHoldsEsp2()) { esp2OffPending = false; return; }
@@ -5613,7 +6314,7 @@ void esp2PowerTick() {
     esp2PollActive = false; esp2SetPower(false);           // graceful -> off after the 10 s min-on
   } else if (millis() - esp2PollStartMs > ESP2_POLL_TIMEOUT_MS) {
     logEvent("ESP1", "ESP2", "IDLE_POLL|NO_REPLY");
-    esp2PollActive = false; esp2SoftResetTried = false; setState(RECOVERY_STATE);   // recovery ladder
+    esp2PollActive = false; esp2SoftResetTried = false; esp2EnResetTried = false; setState(RECOVERY_STATE);   // ladder
   }
 }
 
@@ -5841,12 +6542,68 @@ void handleSms(const String &body) {
       // core 0 (netTask) without netMux (internally consistent there, single task), so writing them
       // from this core-1 SMS handler unguarded was a genuine cross-core String data race (heap
       // pointer/length), the exact hazard class this file's own comments warn about elsewhere.
-      fbPassword = ""; fbRefresh = ""; fbIdToken = ""; fbUid = ""; fbAuthErr = "";
+      // THREE DEVICE ACCOUNTS (3 Dec 2026): every slot. SIGNOUT is the "this board is lost" command; leaving slot 2
+      // or 3 signed in would leave the thief a working account.
+      for (uint8_t s = 0; s < FB_SLOTS; s++) { fbSlotPass[s] = ""; fbSlotRef[s] = ""; }
+      fbIdToken = ""; fbUid = ""; fbAuthErr = "";
       xSemaphoreGive(netMux);
       fbTokenExpiryMs = 0; fbAuthOk = false;
       saveFbAuth();
       logEvent("ESP1", "CFG", "FBASE|SIGNOUT");
-      sendSMS("OK: Signed out of Firebase. Saved logins erased.\nThe website stops updating until you sign in again.");
+      sendSMS("OK: Signed out of Firebase. Saved logins erased (all 3 slots).\nThe website stops updating until you sign in again.");
+      return;
+    }
+    // FBASE,SLOT<n>,<email>,<password>  -- provision slot n (1-3) and sign in on it now.
+    // FBASE,SLOT<n>,FORGET              -- drop slot n's password, keep its refresh token (still signed in).
+    // FBASE,SLOT<n>,CLEAR               -- empty slot n.
+    // THREE DEVICE ACCOUNTS (3 Dec 2026, fb_slots.h). SLOT1 is the same slot FBASE,AUTH sets. Its account's uid must be
+    // on the database's deviceUids list (or be the original device uid) before it can do anything once signed in.
+    if (rest.length() >= 5 && fbSlotFromWord(rest.substring(0, 5).c_str()) >= 0 &&
+        (rest.length() == 5 || rest[5] == ',')) {
+      const int8_t s = fbSlotFromWord(rest.substring(0, 5).c_str());
+      const String slotUse = String("NOT DONE: Wrong format. Use one of:\nFBASE,SLOT") + (s + 1) + ",<email>,<password>\nFBASE,SLOT" +
+                             (s + 1) + ",FORGET\nFBASE,SLOT" + (s + 1) + ",CLEAR";
+      String arg = rest.length() > 6 ? rest.substring(6) : String("");
+      arg.trim();
+      if (arg.equalsIgnoreCase("CLEAR")) {
+        xSemaphoreTake(netMux, portMAX_DELAY);
+        fbSlotMail[s] = ""; fbSlotPass[s] = ""; fbSlotRef[s] = "";
+        const bool wasActive = fbActiveSlot == (uint8_t)s;
+        if (wasActive) { fbIdToken = ""; fbUid = ""; }     // its token is gone with it: the next slot signs in
+        xSemaphoreGive(netMux);
+        if (fbActiveSlot == (uint8_t)s) fbTokenExpiryMs = 0;
+        saveFbAuth();
+        logEvent("ESP1", "CFG", String("FBASE|SLOT") + (s + 1) + "|CLEAR");
+        sendSMS(String("OK: Firebase slot ") + (s + 1) + " emptied.");
+        return;
+      }
+      if (arg.equalsIgnoreCase("FORGET")) {
+        bool haveRef;
+        xSemaphoreTake(netMux, portMAX_DELAY);
+        haveRef = fbSlotRef[s].length() > 0;
+        if (haveRef) fbSlotPass[s] = "";                   // never strand a slot: no token yet -> keep the password
+        xSemaphoreGive(netMux);
+        if (!haveRef) {
+          smsErr("FBASE|SLOT|NOTOKEN", String("NOT DONE: Slot ") + (s + 1) + " has not signed in yet.\nIts password is still needed. Text FBASE,STATUS to check.");
+          return;
+        }
+        saveFbAuth();
+        logEvent("ESP1", "CFG", String("FBASE|SLOT") + (s + 1) + "|FORGET");
+        sendSMS(String("OK: Slot ") + (s + 1) + " password erased. It stays signed in.");
+        return;
+      }
+      int c2 = arg.indexOf(',');
+      if (c2 <= 0) { smsErr("FBASE|FORMAT", slotUse); return; }
+      String em = arg.substring(0, c2); em.trim();
+      String pw = arg.substring(c2 + 1); pw.trim();
+      if (em.indexOf('@') < 0 || pw.length() < 6) { smsErr("FBASE|FORMAT", slotUse); return; }
+      xSemaphoreTake(netMux, portMAX_DELAY);
+      fbSlotMail[s] = em; fbSlotPass[s] = pw; fbSlotRef[s] = "";   // new creds void the slot's old refresh token
+      xSemaphoreGive(netMux);
+      saveFbAuth();
+      fbForceSlot = s; fbAuthFails = 0; fbAuthNextTryMs = 0;   // sign in on THIS slot now: a typo is found today
+      logEvent("ESP1", "CFG", String("FBASE|SLOT") + (s + 1) + "|AUTH");   // note: NO email/password in the log
+      sendSMS(String("OK: Firebase slot ") + (s + 1) + " saved. Signing in on it now.\nText FBASE,STATUS in a minute to check.");
       return;
     }
     // FBASE,STATUS -- why is it not connecting? Reports the blocking precondition, the last
@@ -5858,19 +6615,31 @@ void handleSms(const String &body) {
       // especially: reading their live buffer content (not just .length()) while core 0 is
       // concurrently reassigning either is a genuine use-after-free/torn-read hazard, not just a
       // stale value. This block previously took no lock at all.
-      String uKey, uMail, uRefresh, uPass, uUrl, uUid, uErr;
+      String uKey, uUrl, uUid, uErr;
+      bool anyMail = false;
+      uint8_t usable = 0;                                // THREE DEVICE ACCOUNTS: which slots could sign in
       xSemaphoreTake(netMux, portMAX_DELAY);
-      uKey = fbApiKey; uMail = fbEmail; uRefresh = fbRefresh; uPass = fbPassword;
-      uUrl = fbUrl; uUid = fbUid; uErr = fbAuthErr;
+      uKey = fbApiKey; uUrl = fbUrl; uUid = fbUid; uErr = fbAuthErr;
+      for (uint8_t s = 0; s < FB_SLOTS; s++) {
+        if (fbSlotMail[s].length()) anyMail = true;
+        if (fbSlotUsable(fbSlotMail[s].length() > 0, fbSlotPass[s].length() > 0, fbSlotRef[s].length() > 0))
+          usable |= (uint8_t)(1u << s);
+      }
       xSemaphoreGive(netMux);
       String m = String("FIREBASE: ") + (fbAuthOk ? "signed in" : "NOT signed in");
       const char *block = !firebaseEnabled                      ? "sync is OFF (text FBASE,ON)"
                         : uKey.length() < 8                     ? "no API key (FBASE,APIKEY)"
-                        : !uMail.length()                       ? "no email (FBASE,AUTH)"
-                        : (!uRefresh.length() && !uPass.length()) ? "no password (FBASE,AUTH)"
+                        : !anyMail                              ? "no email (FBASE,AUTH)"
+                        : !usable                               ? "no password (FBASE,AUTH)"
                         : !wifiConnected                        ? "no WiFi (text NET)"
                         : uUrl.length() < 8                     ? "no address (FBASE,<url>)" : nullptr;
       if (block) m += String("\nBlocked: ") + block;
+      // Which account, and which slots are set: "Slot 2 of 1,2" -- the slot the token belongs to, then the usable ones.
+      {
+        String set;
+        for (uint8_t s = 0; s < FB_SLOTS; s++) if (usable & (1u << s)) { if (set.length()) set += ","; set += String(s + 1); }
+        m += String("\nSlot ") + (fbActiveSlot + 1) + " of " + (set.length() ? set : String("none"));
+      }
       // The last snapshot upload's HTTP code (the sign-in code below is only the SIGN-IN's). Without it a
       // signed-in device whose every upload is refused (wrong account vs the rules -> 401) reported
       // as healthy here. 204/200 = ok, 401 = rules refused this account, <0 = no TLS/TCP, 0 = none yet.
@@ -5924,7 +6693,8 @@ void handleSms(const String &body) {
       fbEmail = em; fbPassword = pw; fbRefresh = "";   // new creds void any stored refresh token
       xSemaphoreGive(netMux);
       saveFbAuth();
-      fbSignInPending = true; fbAuthFails = 0; fbAuthNextTryMs = 0;
+      // Slot 1 (FBASE,AUTH is FBASE,SLOT1 by its old name): sign in on slot 1 now, even if slot 2 or 3 is the one in use.
+      fbForceSlot = 0; fbAuthFails = 0; fbAuthNextTryMs = 0;
       logEvent("ESP1", "CFG", "FBASE|AUTH");           // note: NO email/password in the log
       sendSMS("OK: Firebase email and password saved. Signing in now.\nText FBASE,STATUS in a minute to check.");
       return;
@@ -6619,7 +7389,8 @@ void sendDailyReport() {
   r += (faultsToday[0] || faultsToday[1] || faultsToday[2])
        ? "\nFaults: " + String(faultsToday[0]) + " critical, " + String(faultsToday[1]) + " major, " + String(faultsToday[2]) + " minor"
        : String("\nFaults: none");
-  if (nanoResetsToday) r += "\nSensor board resets: " + String(nanoResetsToday);
+  if (nanoResetsToday) r += "\nSensor board resets: " + String(nanoResetsToday)
+                            + (nanoHwResetsToday ? " (" + String(nanoHwResetsToday) + " by reset line)" : "");
   r += "\nBattery " + (battVCalLoaded ? String(battV, 1) + "V" : String("n/a")) +
        ", backup " + ((secInaOk && secHaveV) ? String(secV, 1) + "V" + (secLow ? " LOW" : "") : String("n/a"));
   r += "\nSolar " + (inaUsable(powerIna[INA_SOLAR]) ? String(powerIna[INA_SOLAR].v, 1) + "V " + String(powerIna[INA_SOLAR].i, 1) + "A"
@@ -7063,7 +7834,7 @@ void stateMachineTick() {
           if (esp2Available) dispatchPendingExercise();
           else if (millis() - esp2WarmupMs > ESP2_WARMUP_TIMEOUT_MS) {  // never booted: skip, defer 2 days
             int k = pendingExercise.idx; if (k >= 0 && k < 3) lastPumpUseMs[k] = millis();
-            logEvent("ESP1", "ACT", String("EXERCISE|NOBOOT|") + (k >= 0 ? EX_NAME[k] : "?"));  // ESP2 never powered up
+            logEvent("ESP1", "ACT", String("EXERCISE|NOBOOT|") + (k >= 0 && k < 3 ? EX_NAME[k] : "?"));  // ESP2 never powered up
             pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.acked = false;
             firebaseRemoteExerciseDone("failed", "ESP2 never powered up");   // releases the remote slot
             esp2SetPower(false); setState(IDLE_STATE);
@@ -7071,7 +7842,7 @@ void stateMachineTick() {
         } else if (millis() - esp2WarmupMs > PUMP_EXERCISE_TIMEOUT_MS) {  // no DONE,EXERCISE in time
           int k = pendingExercise.idx; if (k >= 0 && k < 3) lastPumpUseMs[k] = millis();
           // Distinguish "ESP2 never confirmed receipt" (NOACK) from "acked but never finished" (NODONE).
-          logEvent("ESP1", "ACT", String("EXERCISE|") + (pendingExercise.acked ? "NODONE|" : "NOACK|") + (k >= 0 ? EX_NAME[k] : "?"));
+          logEvent("ESP1", "ACT", String("EXERCISE|") + (pendingExercise.acked ? "NODONE|" : "NOACK|") + (k >= 0 && k < 3 ? EX_NAME[k] : "?"));
           firebaseRemoteExerciseDone("failed", pendingExercise.acked ? "ESP2 never reported done" : "ESP2 never acknowledged");
           pendingExercise.active = false; pendingExercise.idx = -1; pendingExercise.sent = false; pendingExercise.acked = false;
           esp2SetPower(false); setState(IDLE_STATE);
@@ -7099,9 +7870,22 @@ void stateMachineTick() {
         break;
       }
       // Soft reset issued: success is detected in the READY branch of handleEsp2Response.
-      // If ESP2 never returns within the budget, escalate to the (capped) power-cycle.
+      // If ESP2 never returns within the budget, take the next rung.
       if (millis() - esp2RecoverMs > ESP2_SOFT_RESET_TIMEOUT_MS) {
-        logEvent("ESP1", "RESET", "ESP2|SOFT_FAILED|POWERCYCLE");
+        // Rung 2 (2 Dec 2026): pulse EN. A frozen ESP2 cannot answer RESET_SELF on the UART, but EN is a wire
+        // and does not care. Preferred over the relay because it leaves the PCF8575 powered -- no inrush, no
+        // relay wear, and the boards are not dropped onto the main battery on the way.
+        if (!esp2EnResetTried && esp2Powered) {
+          esp2EnResetTried = true;
+          esp2EnResets++;
+          esp2EnResetPulse();
+          logEvent("ESP1", "RESET", "ESP2|HW|EN_RESET");
+          esp2Available = false;                 // success = READY, as with RESET_SELF
+          esp2RecoverMs = nzMs(millis());        // the EN rung gets its own budget
+          break;
+        }
+        logEvent("ESP1", "RESET", esp2EnResetTried ? "ESP2|EN_RESET_FAILED|POWERCYCLE"
+                                                   : "ESP2|SOFT_FAILED|POWERCYCLE");
         esp2Escalate();
       }
       break;
@@ -7203,6 +7987,16 @@ void controlTick() {
     if (!finishDosed && sensor.soil[c] < 0) { ctrlNote(c, "SOIL_INVALID"); continue; }   // invalid soil (faulted elsewhere)
     if (!finishDosed && sensor.soil[c] >= colStartPct(c)) {        // not dry enough (its own line, 18 Nov 2026)
       ctrlNote(c, "NOT_DRY|soil=" + String(sensor.soil[c]) + ">=" + String(colStartPct(c)));
+      continue;
+    }
+    /* RAIN HOLD (3 Dec 2026): dry enough to water, but the air says it is already raining. Checked AFTER the
+     * dryness test so it only ever logs for a column that would otherwise have run, and after NANO_STALE above,
+     * which is what guarantees this humidity reading is fresh -- the DHT22 is on the same Nano link. A dosed batch
+     * already mixed (finishDosed) is still finished: the nutrients are in the tank and would otherwise be dumped. */
+    if (!finishDosed && rainHold(sensor.envValid, sensor.hum, mod,
+                                 RAIN_HOLD_FROM_MIN, RAIN_HOLD_TO_MIN, RAIN_HOLD_HUM_PCT)) {
+      ctrlNote(c, "RAIN_HOLD|hum=" + String(sensor.hum, 0) + ">=" + String(RAIN_HOLD_HUM_PCT, 0)
+                    + "|now=" + hhmm(mod));
       continue;
     }
     if (reservoirLow(sensor.msTank != 0, sensor.resLevel, resPauseLevel())) {   // reservoir guard (sec.14.4.1)
@@ -8119,7 +8913,7 @@ void scheduleTick() {
     currentDayStamp = ds;
     logKeepFrom = dayStamp(now - TimeSpan(LOG_KEEP_DAYS, 0, 0, 0));   // CSV logs kept in Firebase from this day on
     faultsToday[0] = faultsToday[1] = faultsToday[2] = 0;
-    nanoResetsToday = 0; esp2PowerCycles = 0;
+    nanoResetsToday = 0; esp2PowerCycles = 0; nanoHwResetsToday = 0;   // the rung-3 daily cap resets too
     reportSentToday = false; nanoDailyResetDone = false;
     energyConsumedWh = energyChargedWh = 0.0;  // reset daily energy totals (B2)
     for (int c = 0; c < NUM_COLUMNS; c++) {
@@ -8187,11 +8981,35 @@ static long uploadNextCatchupDay(long after, long notBefore) {
   return best;
 }
 
+/* PLAN B (19 Nov 2026), log_sync.h: which day the automatic log sync sends now (0 = none). Yesterday's last lines first,
+ * once, just after midnight (fbLogLast says whether that day is complete on the website), then today's on the log_sync.h
+ * timing. Only with a good clock, WiFi, the live report going through (fbLastOk), an idle rig with no watering about to
+ * start (linkBusyFlag) and the setup portal closed: this is the least important thing ESP1 sends. Core 1 only. */
+static long lsSkipDay = 0;                    // yesterday has no file on the card: don't look again that day
+static unsigned long lsYesterdayTryMs = 0;    // when yesterday's last lines were last tried
+static long logSyncPick() {
+  if (!rtcOk || currentDayStamp <= 0 || !wifiConnected || !fbLastOk || portalActive) return 0;
+  if (sysState != IDLE_STATE || wo.active || pendingRun.active || linkBusyFlag) return 0;
+  long y = dayStamp(rtcNow() - TimeSpan(1, 0, 0, 0));
+  if (fbLogLast < y && lsSkipDay != y && (!lsYesterdayTryMs || millis() - lsYesterdayTryMs >= LS_RETRY_MS)) {
+    char path[16]; snprintf(path, sizeof(path), "/%08ld.CSV", y);
+    if (!sdTake(200)) return 0;                                  // SD busy: the next pass looks again
+    bool exists = SD.exists(path);
+    sdGive();
+    if (exists) { lsYesterdayTryMs = millis() ? millis() : 1; return y; }
+    lsSkipDay = y;
+  }
+  if (!logSyncDue(lsState, millis())) return 0;
+  logSyncStarted(lsState, millis());
+  return currentDayStamp;
+}
+
 // Drain a finished upload result, then queue the next day (manual request first, else catch-up).
 // Exponential backoff on failure; the SD file is never deleted, so a failed upload only defers -- no data loss.
 void uploadTick() {
   static unsigned long lastAttemptMs = 0;
   static int attempts = 0;
+  static bool autoInFlight = false;   // PLAN B: the job in flight is the automatic log sync (log_sync.h)
   static const unsigned long BACKOFF[4] = { 30000UL, 120000UL, 480000UL, 1800000UL };  // 30s,2m,8m,30m
 
   // SoftAP admin "Upload logs" button: resolve yesterday HERE (RTC lives on core 1) into a manual request.
@@ -8218,19 +9036,27 @@ void uploadTick() {
     bool fb = uploadWasFb;
     uploadResult = 0; lastAttemptMs = millis();
     const char *to = fb ? "|FIREBASE" : "|SUPABASE";
+    const bool wasAuto = autoInFlight;                 // PLAN B
+    autoInFlight = false;
+    if (wasAuto) to = "|FIREBASE|AUTO";
     if (r == 1) {
       logEvent("ESP1", "UPLOAD", "OK|" + String(s) + ".CSV" + to);
       if (fb) {                                   // only a COMPLETED day moves the mark (today is still growing)
         if (s > fbLogLast && s < currentDayStamp) { fbLogLast = s; prefs.putLong("fblogl", fbLogLast); }
       } else if (s > supaLast) { supaLast = s; saveSupaLast(); }
-      if (manualUploadStamp == s) manualUploadStamp = 0;
+      // BUG FIX 3 (26 Nov 2026): the automatic sync of TODAY's log does not answer an "Upload from the rig" that came in
+      // while it ran. It started before the ask, so the lines since then (a watering that just ended, say) waited for the
+      // next sync, up to an hour. The asked job runs next and sends only what is new (an append, a few KB). For any other
+      // day one copy still answers both: a past day asked for again is sent whole (~1 MB). Found on the PC (26 Nov).
+      if (manualUploadStamp == s && !(wasAuto && s == currentDayStamp)) manualUploadStamp = 0;
       attempts = 0;
     } else if (code == -2) {                      // not on the SD card: nothing to retry
       logEvent("ESP1", "UPLOAD", "MISSING|" + String(s) + ".CSV" + to);
       if (manualUploadStamp == s) manualUploadStamp = 0;
       attempts = 0;
     } else {
-      attempts++;
+      if (wasAuto) logSyncFailed(lsState, millis());   // PLAN B: again in 15 min; it doesn't hold up a day someone asks for
+      else attempts++;
       String why = String("FAIL|") + s + ".CSV|http=" + code + "|try=" + attempts + to;
       if (fb && fbLogFailStep[0]) why += String("|step=") + fbLogFailStep + "|heap=" + fbLogFailHeap + "|blk=" + fbLogFailBlock;
       logEvent("ESP1", "UPLOAD", why);
@@ -8257,8 +9083,15 @@ void uploadTick() {
   // piece. The SD card keeps every day; Supabase (only while Firebase is off) keeps its old catch-up.
   long target = (manualUploadStamp != 0) ? manualUploadStamp
               : toFb ? 0 : uploadNextCatchupDay(supaLast, 0);
+  // PLAN B (log_sync.h): with nothing asked for, the automatic sync may pick a day; today's log, whoever asks, carries on
+  // from the website's copy. Another day asked for again is still sent whole, as before.
+  bool autoJob = false;
+  if (target == 0 && toFb) { target = logSyncPick(); autoJob = (target != 0); }
   if (target == 0) return;
   uploadReqPartial = (target == currentDayStamp);                // today's file: sent as far as it is written
+  uploadReqAppend  = toFb && (autoJob || target == currentDayStamp);
+  uploadReqAuto    = autoJob;
+  autoInFlight     = autoJob;
   uploadReqStamp = target;                                       // hand to netTask
   lastAttemptMs = millis();
 }
@@ -8294,7 +9127,7 @@ void heartbeatTick() {
     esp2Available = false; silenceProbes = 0;
     raiseFault('M', "ESP2_SILENCE", "ESP2");                  // counts + queued SMS (sec.12.1.1)
     // Start the recovery ladder fresh (soft reset first, then power-cycle).
-    if (sysState != EMERGENCY_STOP) { esp2SoftResetTried = false; setState(RECOVERY_STATE); }
+    if (sysState != EMERGENCY_STOP) { esp2SoftResetTried = false; esp2EnResetTried = false; setState(RECOVERY_STATE); }
   }
 }
 
@@ -8417,12 +9250,61 @@ static bool linkBusyNow() {
   return false;
 }
 
+/* CLOUD OTA (3 Dec 2026): the rig's side of "is it safe to update now" (otaCondBlock, ota_update.h). Core 1 only -- every
+ * input is core-1 state. linkReady and the heap are left for the asker: netTask knows the link, and memory is judged
+ * once, by netTask, just before anything is erased.
+ * This rig has no mains: the boards run from the solar battery bank. So "mainsPresent" reads as "the boards are on their
+ * normal supply" -- the main battery, with the secondary-as-backup machinery idle -- and batteryOk as "the main battery
+ * is not low". Losing the supply mid-write is how a board is bricked; the secondary is the emergency reserve, not that. */
+static OtaConditions otaLocalConds() {
+  OtaConditions c = {};
+  c.runActive       = sysState == ACTIVE_STATE || wo.active || pendingRun.active || pendingExercise.active ||
+                      fcPhase != FP_NONE || fbRemoteExerciseId[0] != 0;
+  // Idle, and the website's Manual/Test tab not holding direct control. Someone at the LCD is NOT in here: that only
+  // matters when an update starts (the FW_UPDATE handler refuses it) and at the reboot (which waits for UI_DATA) --
+  // abandoning a two-minute download because an operator opened a menu half way would gain nothing.
+  c.idleState       = sysState == IDLE_STATE && !webManualHeld();
+  c.inOrNearWindow  = linkBusyNow();
+  c.linkReady       = true;
+  c.heapFree        = 0xFFFFFFFFu;
+  c.heapBlock       = 0xFFFFFFFFu;
+  c.mainsPresent    = !esp2OnSecondary && bkState == BK_IDLE;
+  c.batteryOk       = !batteryLow && !batteryCritical;
+  c.faultActive     = esp2Held;
+  c.tankCheckNeeded = tankCheckNeeded;
+  c.busy            = otaPhase != OTA_JOB_IDLE || (otaReqQueue && uxQueueMessagesWaiting(otaReqQueue) > 0);
+  return c;
+}
+static void otaLocalTick() {
+  OtaConditions c = otaLocalConds();               // worked out first: the spinlock below only copies
+  portENTER_CRITICAL(&otaMux); otaLocal = c; portEXIT_CRITICAL(&otaMux);
+}
+
 // Core 1: snapshot the latest readings into the shared struct (POD -> spinlock). Throttled.
 void telemetryCollect() {
   if (millis() - lastTelemCollectMs < 1000) return;
   lastTelemCollectMs = millis();
   linkBusyFlag = linkBusyNow();                                  // read by netTask (core 0), LINK PACE
+  otaLocalTick();                                                // CLOUD OTA: the rig's side of the gate, for netTask
   String deviceTime = tsString();                  // before the lock: an I2C read cannot run with interrupts off
+  /* Water learning (2 Dec 2026): worked out BEFORE the lock too, and for the same reason. wlTargetL's ceiling comes
+   * from mixCapLiters(), which interpolates the tank calibration over its stored points -- a few hundred float ops
+   * that have no business running with interrupts disabled on the core that bit-bangs the Nano link. Every input
+   * here is core-1 state that only core 1 writes, so the spinlock is needed to PUBLISH these values, never to
+   * compute them. */
+  float wlPubK[NUM_COLUMNS], wlPubKraw[NUM_COLUMNS], wlPubWould[NUM_COLUMNS], wlPubPlanned[NUM_COLUMNS];
+  {
+    const float ceilL    = mixCapLiters() - 0.5f;                               // one tank per service, less the floor
+    const float fertMinL = MIXING_TANK_SAFE_MIN / (1.0f - FLUSH_PCT / 100.0f);  // the dosing floor (~6.25 L)
+    for (int c = 0; c < NUM_COLUMNS; c++) {
+      wlPubK[c]     = wlK(wlState[c], colK0[c]);
+      wlPubKraw[c]  = wlKraw(wlState[c]);
+      wlPubWould[c] = wlClipL(wlTargetL(wlPubK[c], sensor.soil[c], (int)colFcPct[c]),
+                              ceilL, fertMinL, WL_MIN_USEFUL_L, false, nullptr);
+      // runLiters() calls mixCapLiters() as well, so it belongs out here with the rest, never inside the lock.
+      wlPubPlanned[c] = runLiters(c);
+    }
+  }
   portENTER_CRITICAL(&telemMux);
   strlcpy(telem.deviceTime, deviceTime.c_str(), sizeof(telem.deviceTime));
   telem.temp = sensor.temp; telem.hum = sensor.hum; telem.lux = sensor.lux;
@@ -8476,8 +9358,10 @@ void telemetryCollect() {
   telem.held        = esp2Held;
   telem.steerRel    = steerRelease;
   telem.holdRepeats = (uint8_t)(sameHoldN > 255 ? 255 : sameHoldN);
-  telem.ackLeftS    = (faultAckUntilMs && (long)(faultAckUntilMs - millis()) > 0)
-                    ? (long)((faultAckUntilMs - millis()) / 1000) : 0;
+  {  // BUG FIX 2 (23 Nov 2026): one millis() reading per deadline (as fcLeftS below), never a wrapped 4,294,967 s
+    long ackMs = (long)(faultAckUntilMs - millis());
+    telem.ackLeftS = (faultAckUntilMs && ackMs > 0) ? ackMs / 1000 : 0;
+  }
   telem.actDisabled = actuationsDisabled;
   telem.exEnabled = exerciseEnabled; telem.exRunS = exerciseRunS;
   for (int c = 0; c < NUM_COLUMNS; c++) {
@@ -8499,7 +9383,10 @@ void telemetryCollect() {
     telem.exNextMin[k] = since >= PUMP_EXERCISE_INTERVAL_MS ? 0 : (long)((PUMP_EXERCISE_INTERVAL_MS - since) / 60000UL);
   }
   telem.wmHeld  = webManualHeld();
-  telem.wmLeftS = telem.wmHeld ? (long)((webManualUntilMs - millis()) / 1000) : 0;
+  {  // BUG FIX 2: as ackLeftS above (webManualHeld() reads millis() once more)
+    long wmMs = (long)(webManualUntilMs - millis());
+    telem.wmLeftS = (telem.wmHeld && wmMs > 0) ? wmMs / 1000 : 0;
+  }
   strlcpy(telem.wmState, webManualState, sizeof(telem.wmState));
   strlcpy(telem.wmWhy,   webManualWhy,   sizeof(telem.wmWhy));
   // Armed forced run: seconds resolved here, never a raw millis() deadline.
@@ -8548,6 +9435,24 @@ void telemetryCollect() {
   telem.runPhaseId = (uint8_t)runPhase;
   telem.runStageL  = run.stageL;   telem.runStageTgt = run.stageTgt;
   telem.runWaterGot = run.waterGot; telem.runWaterTgt = run.waterTgt;
+  // Water learning (2 Dec 2026): the estimate, and what it WOULD have asked for at this moment. Shadow mode means
+  // learnWouldL is never what the rig actually delivers -- it is there to be compared against the fixed budget.
+  for (int c = 0; c < NUM_COLUMNS; c++) {
+    telem.learnK0[c]   = colK0[c];
+    telem.learnFc[c]   = colFcPct[c];
+    telem.learnK[c]    = wlPubK[c];                // worked out above the lock
+    telem.learnKraw[c] = wlPubKraw[c];
+    telem.learnN[c]    = wlState[c].n;
+    telem.learnRef[c]  = wlRefused[c];
+    telem.learnWhy[c]  = wlLastWhy[c];
+    // The two accumulators as well, so the report is a COMPLETE backup: these plus k0 and p_FC are everything
+    // needed to rebuild a column's calibration by hand off the dashboard.
+    telem.learnSumVp[c]   = wlState[c].sVp;
+    telem.learnSumPP[c]   = wlState[c].sPP;
+    telem.learnRestored[c] = wlRestored[c];
+    telem.learnWouldL[c]   = wlPubWould[c];
+    telem.plannedL[c]      = wlPubPlanned[c];
+  }
   for (int i = 0; i < 3; i++) { telem.runDoseTgt[i] = run.doseTgt[i]; telem.runDoseGot[i] = run.doseGot[i]; }
   memcpy(telem.runStage, run.stage, sizeof(telem.runStage));
   // Pump flags from ESP2's reported stage name, resolved here on core 1 so the uploader never
@@ -8558,11 +9463,28 @@ void telemetryCollect() {
     telem.pumpBooster  = live && (!strcmp(run.stage, "Release")        || !strcmp(run.stage, "Flush Release"));
     telem.pumpMixer    = live && !strcmp(run.stage, "Mixing");
   }
+  // AC ON (25 Nov 2026): the pump really powered, for runs, tests, holds and exercises alike. levelWatch and its
+  // two companions are core-1 state (the ESP2 line handler), read here under the same lock as the rest.
+  telem.acPump_    = levelWatch ? (levelWatchTransfer ? 1 : 2) : 0;
+  telem.acOnForMs_ = levelWatch ? (uint32_t)(millis() - levelWatchSinceMs) : 0;
   // Every push request raised so far happened on this core, before this point, so this snapshot already
   // shows the events behind them (see fbPushSeq).
   telem.pushSeq = fbPushSeq;
   telem.valid = true;
   portEXIT_CRITICAL(&telemMux);
+  // LIVE (23 Nov 2026, live_watch.h): while a website page watches, a change of state, run phase, pump, armed forced run,
+  // held fault, actuation switch or manual hold is pushed at once. Raised after this snapshot, so the NEXT one (1 s) carries
+  // it; netTask keeps FB_PUSH_MIN_GAP_MS between reports. Core 1 is telem's only writer, so these reads need no lock.
+  {
+    static uint32_t lastSig = 0;
+    uint32_t sig = liveWatchSig((uint8_t)telem.state, telem.runPhaseId, telem.pumpTransfer, telem.pumpBooster,
+                                telem.pumpMixer, telem.fcArmed, telem.held, telem.actDisabled, telem.wmHeld,
+                                telem.acPump_);   // AC ON (25 Nov 2026): the motor really starting is pushed too
+    if (sig != lastSig) {
+      lastSig = sig;
+      if (liveWatchOn(fbWatchSeenMs, millis())) fbRequestPush();
+    }
+  }
 }
 
 // Core 0: one ThingSpeak update GET. Returns the HTTP status; negative = no connection or no answer (HTTPClient's own
@@ -8672,6 +9594,8 @@ static void fbApplyTls() {
   if (fbTlsReady) return;
   if (fbPinCa && FB_ROOT_CA[0]) fbClient.setCACert(FB_ROOT_CA);
   else                          fbClient.setInsecure();   // [HARDENING TODO] no cert validation
+  // LINK FIX 2 (23 Nov 2026): 15 s, not the core's 120 s (FB_HANDSHAKE_TIMEOUT_S). stop() keeps it, so once is enough.
+  fbClient.setHandshakeTimeout(FB_HANDSHAKE_TIMEOUT_S);
   fbHttp.setReuse(true);                            // <-- the whole point: keep the socket alive
   fbTlsReady = true;
 }
@@ -8686,21 +9610,34 @@ static String fbHostOf(const String &url) {
 // True when a request to url needs a NEW TLS session: none is open, or the open one is to another host.
 static bool fbNeedsHandshake(const String &url) { return !fbClient.connected() || fbHostOf(url) != fbSessionHost; }
 
+// Close the open session, trust policy untouched (LINK FIX, 20 Nov 2026): its record buffers go back to the TLS pool and
+// its small pieces to the heap at once.
+static void fbCloseSession() {
+  fbHttp.end();
+  fbClient.stop();
+  fbSessionHost = "";
+}
+
 // Force the next request to re-apply the trust policy (and drop any open socket), so toggling
 // pinning takes effect immediately instead of at the next reboot.
 static void fbResetTls() {
-  fbHttp.end();
-  fbClient.stop();
+  fbCloseSession();
   fbTlsReady = false;
-  fbSessionHost = "";
 }
 
 // Every Firebase HTTP call goes through here so the handshake counter and timeouts stay honest.
 static bool fbBegin(const String &url) {
+  // LINK FIX (20 Nov 2026): a session still open to ANOTHER host -- the hourly token renewal's, at
+  // securetoken.googleapis.com -- holds the very memory the new one needs. 18h measured with it still open (HTTPClient
+  // closes it only inside begin(), after this check), so with ~33 KB free the check failed every time: the renewal was
+  // skipped while the database session stayed open, and every database request was skipped while the renewal's session
+  // stayed open, until Google dropped it. Close it first, then measure.
+  if (fbClient.connected() && fbHostOf(url) != fbSessionHost) fbCloseSession();
   fbApplyTls();
   if (fbNeedsHandshake(url)) {                      // a fresh TCP+TLS session is about to happen
     // Not without the memory it needs (18 Nov 2026 h): it would fail with http=-1 anyway, after fragmenting the heap.
-    if (heap8Block() < FB_TLS_MIN_BLOCK || heap8Free() < FB_TLS_MIN_FREE) { fbTlsSkips++; return false; }
+    // With the TLS pool only the handshake's small pieces have to fit (fbTlsRoom, LINK FIX 20 Nov 2026).
+    if (!fbTlsRoom()) { fbTlsSkips++; return false; }
     fbHandshakes++;
   }
   fbSessionHost = fbHostOf(url);
@@ -8724,6 +9661,31 @@ static String fbBuildUrl(const String &base, const char *path, const char *suffi
   url = base; url += path; url += "?auth="; url += tok;
   if (suffix) url += suffix;                       // "&print=silent" etc., inside the same block (18 Nov 2026 h)
   return url;
+}
+
+/* LINK FIX 2 (27 Nov 2026, ported here 2 Dec 2026): every database request that gets a 401 comes here with the reply's
+ * body. Firebase answers 401 for a token it no longer takes AND for a request the security rules refuse ("Permission
+ * denied"). Only the first is a reason to renew the token. Every 401 used to drop it, so one path the deployed rules
+ * refuse renewed the token every few seconds (two new secure connections each time) until Google refused, and then the
+ * backoff ladder. A refusal keeps the token and is counted (diagnostics.firebase.denied) and logged at most every 10 min;
+ * a renewal for the token's own sake happens at most once a minute. Core 0 (netTask) only. */
+static void fbDb401(const String &body, const char *what) {
+  if (fbDbDenied(body.c_str())) {
+    fbDenied++;
+    static unsigned long lastDeniedLogMs = 0;
+    if (!fbPollErrLogPending && (!lastDeniedLogMs || millis() - lastDeniedLogMs > 600000UL)) {
+      lastDeniedLogMs = nzMs(millis());
+      snprintf(fbPollErrLog, sizeof(fbPollErrLog), "DENIED|%s|the rules refused it, token kept|n=%lu",
+               what, (unsigned long)fbDenied);
+      fbPollErrLogPending = true;                          // core 1 logs it (no String from core 0)
+    }
+    return;
+  }
+  static unsigned long lastDropMs = 0;
+  if (lastDropMs && millis() - lastDropMs < FB_401_RENEW_GAP_MS) return;
+  lastDropMs = nzMs(millis());
+  xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux);
+  fbTokenExpiryMs = 0;                                     // token rejected -> renewed at the next fbEnsureToken()
 }
 
 /* ---- Token lifecycle -------------------------------------------------------
@@ -8762,16 +9724,18 @@ static void fbNoteAuthError(int code, const String &resp) {
   // netMux: fbAuthErr is read (buffer content, not just .length()) from core-1's FBASE,STATUS
   // handler -- an unlocked write here raced that read (use-after-free/torn-read hazard, not just
   // a stale value).
+  // BUG FIX 2 (23 Nov 2026): the text is built here and only this copy is read below. fbAuthErr itself was read after the
+  // lock was given back, while core 1's FBASE,SIGNOUT may be replacing it.
+  String msg = reason + hint;
   xSemaphoreTake(netMux, portMAX_DELAY);
-  fbAuthErr = reason + hint;
+  fbAuthErr = msg;
   xSemaphoreGive(netMux);
   fbAuthErrMs = millis();
-  Serial.print(F("[FIREBASE] auth failed: ")); Serial.println(fbAuthErr);
+  Serial.print(F("[FIREBASE] auth failed: ")); Serial.println(msg);
   // Hand the reason to core 1 for the SD log. Without this the only witness is the serial
   // monitor -- and you cannot read the portal's copy without suspending the very connection
-  // attempt that produces it.
-  strlcpy(fbAuthErrLog, fbAuthErr.c_str(), sizeof(fbAuthErrLog));
-  fbAuthErrLogPending = true;
+  // attempt that produces it. Only once core 1 has taken the last one (it copies before it clears, see firebaseLogTick).
+  if (!fbAuthErrLogPending) { strlcpy(fbAuthErrLog, msg.c_str(), sizeof(fbAuthErrLog)); fbAuthErrLogPending = true; }
 }
 
 // A locally-detected auth blocker (no network involved). Same reporting path as a Google
@@ -8785,17 +9749,18 @@ static void fbNoteAuthLocal(const char *why) {
   xSemaphoreGive(netMux);
   if (same) return;
   fbAuthErrMs = millis();
-  Serial.print(F("[FIREBASE] auth blocked: ")); Serial.println(fbAuthErr);
-  strlcpy(fbAuthErrLog, fbAuthErr.c_str(), sizeof(fbAuthErrLog));
-  fbAuthErrLogPending = true;
+  Serial.print(F("[FIREBASE] auth blocked: ")); Serial.println(why);        // BUG FIX 2: `why`, not fbAuthErr unlocked
+  if (!fbAuthErrLogPending) { strlcpy(fbAuthErrLog, why, sizeof(fbAuthErrLog)); fbAuthErrLogPending = true; }
 }
 
 // Shared tail: parse a token response, store it, reset the backoff. Returns true on success.
-static bool fbStoreToken(const String &idToken, const String &refresh, unsigned long expSec) {
+// `slot` (3 Dec 2026): the slot the token was minted for -- its refresh token goes back into THAT slot, never slot 1's.
+static bool fbStoreToken(const String &idToken, const String &refresh, unsigned long expSec, uint8_t slot) {
   if (!idToken.length()) return false;
+  if (slot >= FB_SLOTS) slot = 0;
   xSemaphoreTake(netMux, portMAX_DELAY);
   fbIdToken = idToken;
-  if (refresh.length()) fbRefresh = refresh;
+  if (refresh.length()) fbSlotRef[slot] = refresh;
   fbAuthErr = "";
   xSemaphoreGive(netMux);
   // Renew 5 min early so a slow link never uses an expired token mid-request.
@@ -8808,7 +9773,7 @@ static bool fbStoreToken(const String &idToken, const String &refresh, unsigned 
 }
 
 // Exchange the stored refresh token for a fresh ID token. No password involved.
-static bool fbRefreshToken(const String &apiKey, const String &refresh) {
+static bool fbRefreshToken(const String &apiKey, const String &refresh, uint8_t slot) {
   String body = "grant_type=refresh_token&refresh_token=" + refresh;
   if (!fbBegin("https://securetoken.googleapis.com/v1/token?key=" + apiKey)) {
     fbAuthHttp = -1; fbNoteAuthError(-1, ""); return false;
@@ -8834,11 +9799,11 @@ static bool fbRefreshToken(const String &apiKey, const String &refresh) {
   if (de) { fbNoteAuthLocal((String("refresh parse: ") + de.c_str() + " (body " + resp.length() + "B)").c_str()); return false; }
   String uid = r["user_id"] | "";
   if (uid.length()) { xSemaphoreTake(netMux, portMAX_DELAY); fbUid = uid; xSemaphoreGive(netMux); }
-  return fbStoreToken(r["id_token"] | "", r["refresh_token"] | "", (r["expires_in"] | String("3600")).toInt());
+  return fbStoreToken(r["id_token"] | "", r["refresh_token"] | "", (r["expires_in"] | String("3600")).toInt(), slot);
 }
 
 // Provisioning sign-in. This is the only request that carries the device password.
-static bool fbPasswordSignIn(const String &apiKey, const String &email, const String &pass) {
+static bool fbPasswordSignIn(const String &apiKey, const String &email, const String &pass, uint8_t slot) {
   StaticJsonDocument<384> req;
   req["email"] = email; req["password"] = pass; req["returnSecureToken"] = true;
   String body; serializeJson(req, body);
@@ -8860,64 +9825,96 @@ static bool fbPasswordSignIn(const String &apiKey, const String &email, const St
   // compare auth.uid server-side) but you need it to WRITE those rules -- so surface it.
   String uid = r["localId"] | "";
   if (uid.length()) { xSemaphoreTake(netMux, portMAX_DELAY); fbUid = uid; xSemaphoreGive(netMux); }
-  return fbStoreToken(r["idToken"] | "", r["refreshToken"] | "", (r["expiresIn"] | String("3600")).toInt());
+  return fbStoreToken(r["idToken"] | "", r["refreshToken"] | "", (r["expiresIn"] | String("3600")).toInt(), slot);
 }
 
 // Core 0: guarantee a usable ID token, or fail fast under backoff. Called before every request.
+// THREE DEVICE ACCOUNTS (3 Dec 2026, fb_slots.h): the active slot first, then the others in order, moving on only when
+// Google REFUSED a slot. One call can therefore make up to three slots' worth of requests -- only when the earlier
+// slots were refused, which is rare, and the backoff below still applies to the whole round.
 static bool fbEnsureToken() {
   // netMux: fbIdToken is also cleared from core-1's FBASE,SIGNOUT SMS handler (audit fix, 2026-09-08).
   String curTok; xSemaphoreTake(netMux, portMAX_DELAY); curTok = fbIdToken; xSemaphoreGive(netMux);
-  if (curTok.length() && (long)(millis() - fbTokenExpiryMs) < 0) return true;   // still valid
+  // A slot just provisioned (fbForceSlot) signs in now, not when the current token is due: that is what finds a typo
+  // in its password while the person who typed it is still standing there.
+  const bool slotAsked = fbForceSlot >= 0;
+  if (!slotAsked && curTok.length() && (long)(millis() - fbTokenExpiryMs) < 0) return true;   // still valid
   // Due for renewal, but still accepted by Firebase until fbTokenUsableMs (18 Nov 2026 c). While that holds, a renewal
   // that fails or waits out its backoff does not stop the live report and the command polls: they keep the old token.
   bool usable = curTok.length() && fbTokenUsableMs && (long)(millis() - fbTokenUsableMs) < 0;
-  if (fbAuthNextTryMs && (long)(millis() - fbAuthNextTryMs) < 0) return usable;    // backing off
+  if (!slotAsked && fbAuthNextTryMs && (long)(millis() - fbAuthNextTryMs) < 0) return usable;    // backing off
 
-  String apiKey, email, pass, refresh;
-  bool force;
+  String apiKey, mail[FB_SLOTS], pass[FB_SLOTS], ref[FB_SLOTS];
   xSemaphoreTake(netMux, portMAX_DELAY);
-  apiKey = fbApiKey; email = fbEmail; pass = fbPassword; refresh = fbRefresh;
+  apiKey = fbApiKey;
+  for (uint8_t s = 0; s < FB_SLOTS; s++) { mail[s] = fbSlotMail[s]; pass[s] = fbSlotPass[s]; ref[s] = fbSlotRef[s]; }
   xSemaphoreGive(netMux);
-  force = fbSignInPending; fbSignInPending = false;
+  bool force = fbSignInPending; fbSignInPending = false;
+  const int8_t asked = fbForceSlot; fbForceSlot = -1;
+  const uint8_t wasSlot = fbActiveSlot;
+  uint8_t start = wasSlot;
+  if (asked >= 0 && asked < FB_SLOTS) { start = (uint8_t)asked; force = true; }   // the asked slot, with its password
   if (apiKey.length() < 8) {
     fbAuthOk = false;
     fbNoteAuthLocal("no Web API key stored (portal form, or FBASE,APIKEY,<key>)");
     return false;
   }
 
+  uint8_t mask = 0;
+  for (uint8_t s = 0; s < FB_SLOTS; s++)
+    if (fbSlotUsable(mail[s].length() > 0, pass[s].length() > 0, ref[s].length() > 0)) mask |= (uint8_t)(1u << s);
+  uint8_t order[FB_SLOTS];
+  const uint8_t n = fbSlotOrder(start, mask, order);
+
   // refused (18 Nov 2026 c): Google answered and said no (any HTTP status, or a 200 that would not parse). Only that is a
   // credential problem; a request that never got an answer (fbAuthHttp <= 0) is the network.
   bool ok = false, tried = false, refused = false;
-  // Prefer the refresh token; only fall back to the password when provisioning or when the
-  // refresh token has been revoked/expired (a forced sign-in from the portal also lands here).
-  if (!force && refresh.length()) { tried = true; ok = fbRefreshToken(apiKey, refresh); refused = !ok && fbAuthHttp > 0; }
-  // The password only when Google REFUSED the refresh token (or there is none, or a forced sign-in): a refresh that never
-  // reached Google would fail the same way with the password, one more handshake for nothing (18 Nov 2026 c).
-  if (!ok && email.length() && pass.length() && (force || !refresh.length() || refused)) {
-    tried = true;
-    ok = fbPasswordSignIn(apiKey, email, pass);
-    if (!ok && fbAuthHttp > 0) refused = true;
-    if (ok) fbCredsPersistPending = true;                                          // persist the new refresh token
-  }
-  if (!ok) {
-    fbAuthOk = false;
-    // Nothing was even attempted: the key is present but there is no password and no refresh
-    // token, so there is no credential to exchange. Previously this fell straight into the
-    // backoff and reported nothing at all.
-    if (!tried) fbNoteAuthLocal("have API key but no password and no refresh token");
-    if (!usable) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); } // don't reuse a dead token
-    if (tried && !refused) {
-      // No request got an answer from Google: the network, not the credentials. Soon again, no escalation (18 Nov 2026 c).
-      fbAuthNextTryMs = nzMs(millis() + FB_AUTH_NET_RETRY_MS);
-    } else {
-      // Escalate: 30 s -> 2 m -> 8 m -> 30 m. Retrying a wrong password every poll is
-      // credential hammering and Google will rate-limit or lock the account.
-      fbAuthNextTryMs = millis() + FB_AUTH_BACKOFF[fbAuthFails < 4 ? fbAuthFails : 3];
-      if (fbAuthFails < 4) fbAuthFails++;
+  uint8_t okSlot = start;
+  for (uint8_t k = 0; k < n; k++) {
+    const uint8_t s = order[k];
+    const bool f = force && s == start;                    // a forced sign-in is for its own slot, never the next ones
+    bool sOk = false, sTried = false, sRefused = false;
+    // Prefer the refresh token; only fall back to the password when provisioning or when the
+    // refresh token has been revoked/expired (a forced sign-in from the portal also lands here).
+    if (!f && ref[s].length()) { sTried = true; sOk = fbRefreshToken(apiKey, ref[s], s); sRefused = !sOk && fbAuthHttp > 0; }
+    // The password only when Google REFUSED the refresh token (or there is none, or a forced sign-in): a refresh that never
+    // reached Google would fail the same way with the password, one more handshake for nothing (18 Nov 2026 c).
+    if (!sOk && mail[s].length() && pass[s].length() && (f || !ref[s].length() || sRefused)) {
+      sTried = true;
+      sOk = fbPasswordSignIn(apiKey, mail[s], pass[s], s);
+      if (!sOk && fbAuthHttp > 0) sRefused = true;
+      if (sOk) fbCredsPersistPending = true;                                       // persist the new refresh token
     }
-    return usable;
+    if (sTried) { tried = true; refused = sRefused; }
+    ok = sOk;
+    if (ok) { okSlot = s; break; }
+    // Only a refusal (or a forced slot with nothing to sign in with) moves on; the network fails every slot alike.
+    if (sTried && !fbSlotFailOver(sOk, sRefused)) break;
   }
-  return ok;
+  if (ok) {
+    fbActiveSlot = okSlot;
+    if (okSlot != wasSlot && !fbSlotLogPending) {          // core 1 logs it (no String from core 0)
+      snprintf(fbSlotLog, sizeof(fbSlotLog), "SLOT|%u|%s|was %u", (unsigned)okSlot + 1,
+               (asked >= 0 && okSlot == (uint8_t)asked) ? "SIGNED_IN_AS_ASKED" : "TOOK_OVER", (unsigned)wasSlot + 1);
+      fbSlotLogPending = true;
+    }
+    return true;
+  }
+  fbAuthOk = false;
+  // Nothing was even attempted: the key is present but no slot has a password or a refresh token, so there is no
+  // credential to exchange. Previously this fell straight into the backoff and reported nothing at all.
+  if (!tried) fbNoteAuthLocal("have API key but no slot has a password or a refresh token");
+  if (!usable) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); } // don't reuse a dead token
+  if (tried && !refused) {
+    // No request got an answer from Google: the network, not the credentials. Soon again, no escalation (18 Nov 2026 c).
+    fbAuthNextTryMs = nzMs(millis() + FB_AUTH_NET_RETRY_MS);
+  } else {
+    // Escalate: 30 s -> 2 m -> 8 m -> 30 m. Retrying a wrong password every poll is
+    // credential hammering and Google will rate-limit or lock the account.
+    fbAuthNextTryMs = millis() + FB_AUTH_BACKOFF[fbAuthFails < 4 ? fbAuthFails : 3];
+    if (fbAuthFails < 4) fbAuthFails++;
+  }
+  return usable;
 }
 
 // Text for an SD log line (18 Nov 2026 g): printable ASCII only, line breaks and tabs as single spaces. Core 0.
@@ -8951,10 +9948,15 @@ static bool firebaseUploadLiveOnce() {
   // from core-1's FBASE,SIGNOUT SMS handler, so the two unguarded reads further below (previously
   // bare fbIdToken.length()/fbAuthErr.length()) were the same cross-core String race already fixed
   // elsewhere in this file.
-  bool signedIn; String authErr;
+  bool signedIn; String authErr, devUid;
+  uint8_t slotMask = 0;                            // THREE DEVICE ACCOUNTS: the slots that could sign in
   xSemaphoreTake(netMux, portMAX_DELAY);
   base = fbUrl; enabled = firebaseEnabled;
-  credsCfg = fbApiKey.length() > 0 && (fbRefresh.length() > 0 || fbPassword.length() > 0);
+  for (uint8_t s = 0; s < FB_SLOTS; s++)
+    if (fbSlotUsable(fbSlotMail[s].length() > 0, fbSlotPass[s].length() > 0, fbSlotRef[s].length() > 0))
+      slotMask |= (uint8_t)(1u << s);
+  credsCfg = fbApiKey.length() > 0 && slotMask != 0;
+  devUid   = fbUid;
   tsCfg    = tsKey1.length() > 0 || tsKey2.length() > 0 || tsKey3.length() > 0;
   supaCfg  = supaUrl.length() > 0 && supaKey.length() > 0;
   signedIn = fbIdToken.length() > 0;
@@ -8964,7 +9966,11 @@ static bool firebaseUploadLiveOnce() {
 
   TelemetrySnapshot t;
   portENTER_CRITICAL(&telemMux); t = telem; portEXIT_CRITICAL(&telemMux);
-  if (!t.valid || WiFi.status() != WL_CONNECTED) { fbLastOk = false; fbLastSkip = t.valid ? "wifi" : "no-snapshot"; return false; }
+  if (!t.valid || WiFi.status() != WL_CONNECTED) {
+    fbLastOk = false; fbLastSkip = t.valid ? "wifi" : "no-snapshot";
+    if (t.valid) fbReportWaits++;                                    // LINK FIX: counted for the website's Diagnostics
+    return false;
+  }
 
   // An mbedTLS session needs ~40-50 KB. Skipping a dashboard tick is much cheaper than a failed
   // alloc mid-handshake, and fbLastHeap makes the long-run fragmentation trend visible on PAGE_GSM.
@@ -8973,14 +9979,16 @@ static bool firebaseUploadLiveOnce() {
   // 18 Nov 2026 (h): byte-addressable memory (see MEMORY for the network). With a session open to the database only the
   // report's text has to fit; without one the handshake must fit as well, next to that text -- otherwise the report waits
   // and the next command poll (no body) opens the session for it.
+  // LINK FIX (20 Nov 2026): a session left open to another host (the token renewal's) is closed before measuring, as in
+  // fbBegin(), and a new session needs only fbTlsRoom(): its record buffers wait in the TLS pool.
+  if (fbClient.connected() && fbHostOf(base) != fbSessionHost) fbCloseSession();
   bool tls = fbNeedsHandshake(base);
   uint32_t free8 = heap8Free(), block8 = heap8Block();
   fbLastHeap = free8; fbLastBlock = block8;
-  bool roomy = tls ? (block8 >= FB_TLS_MIN_BLOCK + FB_REPORT_MIN_BLOCK && free8 >= FB_TLS_MIN_FREE + FB_REPORT_MIN_BLOCK)
-                   : (block8 >= FB_REPORT_MIN_BLOCK);
-  if (!roomy) { fbLastOk = false; fbLastSkip = "memory"; return false; }
+  bool roomy = block8 >= FB_REPORT_MIN_BLOCK && (!tls || fbTlsRoom(FB_REPORT_MIN_BLOCK));
+  if (!roomy) { fbLastOk = false; fbLastSkip = "memory"; fbReportWaits++; return false; }
 
-  if (!fbEnsureToken()) { fbLastOk = false; fbLastSkip = "login"; return false; }   // no token -> no request (respects backoff)
+  if (!fbEnsureToken()) { fbLastOk = false; fbLastSkip = "login"; fbReportWaits++; return false; }   // no token -> no request (respects backoff)
   fbLastSkip = "";
 
   // 10240 B: zones + run node + the diagnostics tree + fault/forceArmed + the raw sensor block
@@ -9016,13 +10024,16 @@ static bool firebaseUploadLiveOnce() {
   // LINK PACE (18 Nov 2026 e): the pace of the mode ESP1 is in, and the mode itself ("idle" / "watched" / "busy").
   // The website derives its "late" / "lost" thresholds from refreshMs, so a pace change here needs no website change.
   // meta.live (the 1 s realtime flag of 17-18 Nov) is no longer sent.
+  // LIVE (23 Nov 2026): meta.watched = a website page is watching, so refreshMs is the live pace (10 s, 15 s busy).
   LinkMode lm = linkModeNow();
   meta["refreshMs"] = linkPaceMs(lm);
   meta["linkMode"]  = linkModeName(lm);
+  meta["watched"]   = fbWatchedNow();
 
   JsonObject system = doc.createNestedObject("system");
   system["state"] = stateLabel(t.state, t.actDisabled);
-  system["firmware"] = "web v.4 (2026-11-18h)";          // the dashboard names the firmware it is talking to
+  system["firmware"] = "web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup)";   // the dashboard names the firmware it is talking to
+  system["fwVersion"] = FW_ID + 5;                 // CLOUD OTA (3 Dec 2026): what an FW_UPDATE is matched against
   // 18 Nov 2026 (website parity): this boot's reset reason, starts today, seconds since this start, and the two
   // watering thresholds, which the website could only ask for before.
   system["bootReason"]   = bootReasonStr;
@@ -9127,6 +10138,10 @@ static bool firebaseUploadLiveOnce() {
   act["transferRunning"] = t.pumpTransfer;
   act["boosterRunning"]  = t.pumpBooster;
   act["mixerRunning"]    = t.pumpMixer;
+  // AC ON (25 Nov 2026): the AC pump ESP2 really powered (PUMP,<p>,ON .. PUMP,OFF), not the stage that asked for it. The
+  // website shows "the motor is now running" from this; firmware without it leaves the field out.
+  act["acPump"] = t.acPump_ == 1 ? "TRANSFER" : t.acPump_ == 2 ? "BOOSTER" : "OFF";
+  if (t.acPump_) act["acOnForMs"] = t.acOnForMs_;
 
   /* ---- diagnostics ------------------------------------------------------------------------
    * The dashboard's Diagnostics tab and Run-progress panel read everything below. None of it was
@@ -9154,11 +10169,53 @@ static bool firebaseUploadLiveOnce() {
   dfb["freeHeap"]       = fbLastHeap;              // byte-addressable (18 Nov 2026 h; INTERNAL before, ~40 KB too high)
   dfb["maxAllocHeap"]   = fbLastBlock;             // its largest block (18 Nov h; was the IRAM block, always 40,948)
   dfb["tlsSkips"]       = fbTlsSkips;              // new sessions not tried for want of memory (18 Nov 2026 h)
+  dfb["denied"]         = fbDenied;                // LINK FIX 2: 401s the RULES caused; the token was kept, not renewed
+  dfb["smallReads"]     = fbSmallOne ? "one" : "four";   // the four small nodes: one request, or one each
+  // LINK FIX (20 Nov 2026): reports that were due but waited (memory, sign-in, Wi-Fi), the TLS pool (slots reserved at
+  // boot, free now, connections that used it, and record buffers it could not give), and netTask's unused stack.
+  dfb["reportWaits"]    = fbReportWaits;
+  {
+    uint8_t slots = 0, slotsFree = 0; uint32_t hits = 0, misses = 0;
+    tlsPoolStats(&slots, &slotsFree, &hits, &misses);
+    JsonObject tp = dfb.createNestedObject("tlsPool");
+    tp["slots"] = slots; tp["free"] = slotsFree; tp["hits"] = hits; tp["misses"] = misses;
+    tp["slotBytes"] = (uint32_t)tlsPoolSlotBytes();
+  }
+  dfb["netStackFree"]   = (uint32_t)uxTaskGetStackHighWaterMark(NULL);   // this runs on netTask
   dfb["linkResets"]     = fbLinkResets;            // fresh TLS sessions forced after failed reports (18 Nov 2026 e)
   dfb["wifiRejoins"]    = fbWifiRejoins;           // WiFi left and joined again after more of them
   dfb["textFixes"]      = fbTextFixes;             // reports whose text was cleaned before sending (18 Nov 2026 g)
   dfb["tlsValidationEnabled"] = fbPinCa;
   if (authErr.length()) dfb["lastAuthError"] = authErr;   // Google's reason string, never a secret
+  // THREE DEVICE ACCOUNTS (3 Dec 2026): which slot the token belongs to (1-3), how many slots could sign in, and that
+  // account's uid -- the value the owner puts in the database's deviceUids list. A uid is not a secret: the rules name
+  // the original one in the clear. Never the email, never a password or a token.
+  dfb["accountSlot"]    = (uint8_t)(fbActiveSlot + 1);
+  dfb["accountSlots"]   = fbSlotCount(slotMask);
+  if (devUid.length()) dfb["deviceUid"] = devUid;
+
+  // CLOUD OTA (3 Dec 2026): the version an update is matched against, the app slot this boot runs from and the size of
+  // the one that would receive, where an update has got to, and how the last one this boot ended. "rollback": false is
+  // said out loud on purpose: this bootloader has none (CLAUDE.md Rule 6d). Built on netTask, which owns otaJob.
+  {
+    JsonObject dot = dg.createNestedObject("ota");
+    dot["version"] = FW_ID + 5;
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    dot["runningSlot"] = run ? run->label : "?";
+    dot["slotBytes"]   = otaPartBytes();
+    const uint8_t ph = otaPhase;
+    dot["state"] = ph == OTA_JOB_MANIFEST ? "checking" : ph == OTA_JOB_DOWNLOAD ? "downloading"
+                 : ph == OTA_JOB_INSTALLED ? "installed" : "idle";
+    if (ph != OTA_JOB_IDLE) dot["target"] = (const char *)otaJob.want;
+    if (ph == OTA_JOB_DOWNLOAD) {
+      dot["chunk"]  = otaJob.chunk;
+      dot["chunks"] = otaJob.m.chunks;
+      dot["bytes"]  = otaJob.written;
+      dot["of"]     = otaJob.m.bytes;
+    }
+    if (otaLast[0]) dot["last"] = (const char *)otaLast;
+    dot["rollback"] = false;
+  }
 
   JsonObject dts = dg.createNestedObject("thingspeak");
   dts["configured"]   = tsCfg;
@@ -9166,7 +10223,8 @@ static bool firebaseUploadLiveOnce() {
   dts["lastUploadOk"] = lastTsOk;
 
   JsonObject dlu = dg.createNestedObject("logUpload");     // 2026-11-17: the CSV logs go to Firebase
-  dlu["target"]          = (firebaseEnabled && fbUrl.length() >= 8) ? "firebase" : (supaCfg ? "supabase" : "none");
+  // BUG FIX 2 (23 Nov 2026): the copies taken under netMux above, not fbUrl itself (a String core 1 may be replacing).
+  dlu["target"]          = (enabled && base.length() >= 8) ? "firebase" : (supaCfg ? "supabase" : "none");
   dlu["busy"]            = uploadBusy;
   dlu["lastUploadedDay"] = fbLogLast;
   dlu["keepFromDay"]     = (long)logKeepFrom;
@@ -9184,6 +10242,15 @@ static bool firebaseUploadLiveOnce() {
   if (t.lastFaultAt[0]) dsy["lastFaultTime"] = t.lastFaultAt;
   // Lock Screen status (Part 2, item M). The website shows it, and since 2026-11-05 can set it with LCD_LOCK.
   dsy["lcdLocked"] = lcdLocked;
+  // 2 Dec 2026. The three facts that prove this build is the one running, and that its two new wires work:
+  //   esp2AlwaysOn  -- the power model in force (false = the old OFF-during-idle build)
+  //   nanoHwResets  -- GPIO32 pulses today (0 is the healthy value; non-zero means the Nano needed rung 3)
+  //   esp2EnResets  -- GPIO14 pulses since boot (0 is healthy; non-zero means ESP2 froze and was reset)
+  dsy["esp2AlwaysOn"] = (bool)ESP2_ALWAYS_ON;
+  dsy["nanoHwResets"] = (uint16_t)nanoHwResetsToday;
+  dsy["esp2EnResets"] = esp2EnResets;
+  // Water learning (2 Dec 2026): false means shadow mode -- the learner reports but WATER_BUDGET_L still decides.
+  dsy["waterLearnActs"] = (bool)WATER_LEARN_ACTS;
 
   // Tank check (18 Nov 2026): scheduled runs wait while it is needed; the website shows it and can confirm it
   // (TANK_CHECK_OK), as SMS TANKCHECK,OK and the LCD row do. Read across cores like lcdLocked: a bool and a short
@@ -9410,7 +10477,12 @@ static bool firebaseUploadLiveOnce() {
     if (t.planYmd > 0) { z["plan"] = (char *)t.plan[c]; z["planFrom"] = t.planYmd; }
     // Why a due column may be passed over (18 Nov 2026): resting after repeated faults (minutes left), or the whole
     // day closed by a STOP reply or a lost fault. Absent / false = neither.
-    if (colSnoozeUntil[c] && (long)(millis() - colSnoozeUntil[c]) < 0) z["restMin"] = (uint32_t)((colSnoozeUntil[c] - millis()) / 60000UL + 1);
+    {  // BUG FIX 2 (23 Nov 2026): one reading of each (core 1 writes colSnoozeUntil). Read twice, a rest that ended
+       // between the two came out as 71,583 minutes.
+      unsigned long until = colSnoozeUntil[c];
+      long leftMs = (long)(until - millis());
+      if (until && leftMs > 0) z["restMin"] = (uint32_t)((unsigned long)leftMs / 60000UL + 1);
+    }
     if (dayDoneToday(c)) z["skippedToday"] = true;
     // The column's watering lines as they apply (18 Nov 2026): Soil start (waters below it) and Too wet (a warning
     // above it). *Own = its own value, not the default.
@@ -9418,6 +10490,38 @@ static bool firebaseUploadLiveOnce() {
     z["soilWetPct"]   = colWetPct(c);
     if (colSoilStart[c] >= 0) z["soilStartOwn"] = true;
     if (colSoilWet[c]   >= 0) z["soilWetOwn"]   = true;
+    /* How much water this column's next run will deliver. ALWAYS published, for every column, calibrated or not --
+     * these two were inside the "has a hand calibration" guard below until 3 Dec 2026, which was defensible while
+     * the learner only reported. Now that it sizes the run, the litres heading for the valves are the single most
+     * important number on the page, and an uncalibrated column is exactly the case where the operator most needs to
+     * see that the answer is still the compiled budget. plannedLiters IS runLiters(): what runUiBegin will put in
+     * run.waterTgt, what calcDose sizes the nutrient batch for, and what goes on the wire to ESP2 as WATER,<L>. */
+    z["budgetLiters"]  = WATER_BUDGET_L[c];     // the compiled fallback
+    z["plannedLiters"] = t.plannedL[c];         // what the next run actually delivers (== budgetLiters when dormant)
+    /* Water learning (2 Dec 2026). Published only once this column has a hand calibration to anchor it; until then
+     * there is nothing to report but the absence, which learnWhy already says. learnK is what this column's own
+     * runs imply, learnKraw the unclamped fit (so a k pinned against its guard rail is visible rather than
+     * flattered), and learnWouldLiters what it would ask for right now -- next to the fixed budget it is NOT
+     * replacing yet. learnWhy is the WlVerdict of the last sample: 0 accepted, otherwise why it was refused. */
+    if (t.learnK0[c] > 0.0f) {
+      z["learnK0"]           = t.learnK0[c];
+      z["learnFcPct"]        = t.learnFc[c];
+      z["learnK"]            = t.learnK[c];
+      z["learnKraw"]         = t.learnKraw[c];
+      z["learnSamples"]      = t.learnN[c];
+      z["learnRefused"]      = t.learnRef[c];
+      z["learnWarmingUp"]    = (t.learnN[c] < WL_MIN_SAMPLES);
+      z["learnWouldLiters"]  = t.learnWouldL[c];
+      // The accumulators too: with k0 and p_FC these are the whole calibration, so the cloud always holds a
+      // complete copy that can be read off the dashboard and typed back in after a wiped flash.
+      z["learnSumVp"]        = t.learnSumVp[c];
+      z["learnSumPP"]        = t.learnSumPP[c];
+      // Only ever present when it happened, so it reads as an event rather than a permanent flag.
+      if (t.learnRestored[c]) z["learnRestored"] = true;
+    }
+    // Left out entirely until a run has completed its two hours, so an absent learnWhy says "no sample yet"
+    // rather than 0 claiming the last one was accepted.
+    if (t.learnWhy[c] != WL_WHY_NONE) z["learnWhy"] = t.learnWhy[c];
     if (!COLUMN_ENABLED[c]) continue;                   // no sensor data for a disabled column
     if (t.soil[c] >= 0) z["moisture"] = t.soil[c];
     if (t.npkValid[c]) {
@@ -9479,7 +10583,7 @@ static bool firebaseUploadLiveOnce() {
   // 18 Nov 2026 (h): the text needs ONE byte-addressable block of its length; checked before asking, with 1 KB to spare
   // for the request around it. Not enough: this report waits (skip "memory", not a failure) and the next tick tries.
   size_t need = measureJson(doc) + 1;
-  if (heap8Block() < need + 1024) { fbAttempts--; fbLastOk = false; fbLastSkip = "memory"; return false; }
+  if (heap8Block() < need + 1024) { fbAttempts--; fbLastOk = false; fbLastSkip = "memory"; fbReportWaits++; return false; }
   String payload;
   if (!payload.reserve(need)) { fbLastOk = false; fbLastHttp = -101; fbFailures++; return false; }
   serializeJson(doc, payload);
@@ -9534,7 +10638,7 @@ static bool firebaseUploadLiveOnce() {
       fbReplyLogPending = true;
     }
   }
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; }  // token rejected -> force a renew next tick
+  if (code == 401) fbDb401(reply, "live");                  // the token -> renewed; the rules -> kept (LINK FIX 2)
   return fbLastOk;
 }
 // Every call counts once it has FINISHED (18 Nov 2026 c), so firebaseLogTick() never reads a result still on the wire.
@@ -9553,9 +10657,9 @@ static int fbLogRequest(const String &base, const String &path, const char *meth
   int code;
   if (!strcmp(method, "PUT")) { fbHttp.addHeader("Content-Type", "application/json"); code = fbHttp.PUT((uint8_t *)body.c_str(), body.length()); }
   else code = fbHttp.sendRequest(method);
-  if (code > 0) fbHttp.getString();                        // drain: never leave a body on the reused socket
+  String reply = (code > 0) ? fbHttp.getString() : String();   // drain: never leave a body on the reused socket
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; }
+  if (code == 401) fbDb401(reply, "logs");                  // LINK FIX 2
   return code;
 }
 // A piece of the CSV as a JSON string. RTDB needs valid UTF-8 and this log is ASCII; the only other bytes in it are line
@@ -9576,6 +10680,8 @@ struct FbLogJob {
   bool active; uint8_t phase; long stamp; char day[9]; char path[16];
   size_t size, off; uint16_t n; bool partial; unsigned long startMs;
   uint8_t netTries;                                         // connection failures on the current step
+  bool append;                                              // PLAN B: carry on from the website's copy (log_sync.h)
+  bool autoSync;                                            // PLAN B: started by the automatic sync
 };
 const uint8_t FB_LOG_NET_TRIES = 3;                         // a dropped connection: this many fresh sockets per step
 static FbLogJob fbLogJob = {};
@@ -9594,12 +10700,24 @@ static void fbLogJobFinish(bool ok, int code) {
   uploadResStamp = fbLogJob.stamp; uploadResult = ok ? 1 : 2;
   uploadReqStamp = 0; uploadBusy = false;
 }
-static void fbLogJobBegin(long stamp, const char *path, bool partial) {
+static void fbLogJobBegin(long stamp, const char *path, bool partial, bool append = false, bool autoSync = false) {
   fbLogJob = FbLogJob();
   fbLogJob.active = true; fbLogJob.phase = 0; fbLogJob.stamp = stamp; fbLogJob.partial = partial;
+  fbLogJob.append = append; fbLogJob.autoSync = autoSync;   // PLAN B (log_sync.h)
   snprintf(fbLogJob.day, sizeof(fbLogJob.day), "%08ld", stamp);
   strlcpy(fbLogJob.path, path, sizeof(fbLogJob.path));
   fbLogJob.startMs = millis();
+}
+// PLAN B (log_sync.h): the index entry for a copy of `size` bytes in `chunks` pieces. An append copy also says who
+// started it ("auto" = the automatic sync, "asked" = Upload from the rig), which the website shows.
+static String fbLogIndexJson(const char *state, size_t size, uint16_t chunks, bool partial) {
+  String j;
+  j.reserve(150);
+  j = "{\"state\":\""; j += state; j += "\",\"size\":"; j += (unsigned long)size; j += ",\"chunks\":"; j += chunks;
+  j += ",\"partial\":"; j += partial ? "true" : "false";
+  if (fbLogJob.append) { j += ",\"sync\":\""; j += fbLogJob.autoSync ? "auto" : "asked"; j += "\""; }
+  j += ",\"at\":{\".sv\":\"timestamp\"}}";
+  return j;
 }
 // Days older than logKeepFrom leave Firebase (their pieces and their index entry). A few per upload at most.
 static void fbLogRetention(const String &base) {
@@ -9656,6 +10774,28 @@ static void fbLogJobStep() {
       fbLogRequest(base, idx, "PUT", "{\"state\":\"missing\",\"at\":{\".sv\":\"timestamp\"}}");
       fbLogJobFinish(false, -2); return;
     }
+    if (fbLogJob.append) {
+      // PLAN B (19 Nov 2026), log_sync.h: carry on from where the website's copy of this day ends, sending only what is
+      // new, instead of the whole day again (about 1.1 MB by night).
+      if (!fbBegin(fbBuildUrl(base, idx.c_str()))) return;      // no session yet: wait (bounded by FB_LOG_JOB_MAX_MS)
+      int httpCode = fbHttp.GET();
+      String resp = (httpCode > 0) ? fbHttp.getString() : "";  // read error bodies too: an unread one poisons the socket
+      fbHttp.end();
+      if (httpCode == 401) { fbDb401(resp, "logs/index"); if (fbDbDenied(resp.c_str())) fbLogJobFinish(false, 401); return; }
+      if (httpCode < 0) { if (!fbLogNetRetry(httpCode)) fbLogJobFinish(false, httpCode); return; }
+      long have = -1, chunks = -1;
+      if (httpCode == 200 && resp.length() && resp != "null") {
+        StaticJsonDocument<256> d;
+        if (!deserializeJson(d, resp) && !strcmp(d["state"] | "", "done")) { have = d["size"] | -1L; chunks = d["chunks"] | -1L; }
+      }
+      unsigned long startPiece = 0, startOff = 0;
+      if (logSyncResumeAt(have, chunks, LOG_CHUNK_BYTES, fbLogJob.size, &startPiece, &startOff)) {
+        fbLogJob.n = (uint16_t)startPiece; fbLogJob.off = startOff;
+        fbLogJob.phase = 1; fbLogJob.netTries = 0;
+        return;
+      }
+      // No copy to carry on from: the day starts afresh below (any older copy cleared) and says how far it got as it goes.
+    }
     int code = fbLogRequest(base, String("/logs/files/") + fbLogJob.day + ".json", "DELETE", "");   // an older copy
     if (!fbOk(code)) { if (!fbLogNetRetry(code)) fbLogJobFinish(false, code); return; }
     code = fbLogRequest(base, idx, "PUT", String("{\"state\":\"uploading\",\"size\":") + fbLogJob.size +
@@ -9700,21 +10840,42 @@ static void fbLogJobStep() {
       fbLogJobFinish(false, code); return;
     }
     fbLogJob.off += got; fbLogJob.n++; fbLogJob.netTries = 0;
+    // PLAN B (log_sync.h): every few pieces a long copy says how far it is, so one cut short carries on from here.
+    if (fbLogJob.append && fbLogJob.n % LS_CHECKPOINT_PIECES == 0 && fbLogJob.off < fbLogJob.size &&
+        fbLogJob.off == (size_t)fbLogJob.n * LOG_CHUNK_BYTES) {
+      fbLogRequest(base, idx, "PUT", fbLogIndexJson("done", fbLogJob.off, fbLogJob.n, true));   // best effort
+    }
     return;
   }
-  int code = fbLogRequest(base, idx, "PUT", String("{\"state\":\"done\",\"size\":") + fbLogJob.size +
-                                         ",\"chunks\":" + fbLogJob.n + ",\"partial\":" + (fbLogJob.partial ? "true" : "false") +
-                                         ",\"at\":{\".sv\":\"timestamp\"}}");
+  int code = fbLogRequest(base, idx, "PUT", fbLogIndexJson("done", fbLogJob.size, fbLogJob.n, fbLogJob.partial));
   if (!fbOk(code) && fbLogNetRetry(code)) return;
-  if (fbOk(code)) fbLogRetention(base);
+  if (fbOk(code) && !(fbLogJob.append && fbLogJob.partial)) fbLogRetention(base);   // PLAN B: not on every hourly sync
   fbLogJobFinish(fbOk(code), code);
 }
 // irrigation/logRequest = {day, at}: the website's "Upload from the rig". Only a CHANGE of `at` counts (see the viewer poll).
-static void firebasePollLogRequest() {
-  static unsigned long lastPollMs = 0;
+/* LINK FIX 2 (27 Nov 2026, ported here 2 Dec 2026): each of the four small nodes is now read in two halves -- a FETCH
+ * half (its own request, at its own cadence) and this APPLY half, which acts on the node's JSON. The split lets the same
+ * acting code run whether the value came from the node's own read or from the ONE combined request
+ * (firebasePollSmall). A null variant means the node does not exist: the same "nothing stored yet, so the first write is
+ * new" first read the single-node path has always treated as primed. BUG FIX 3's "a failed read is not a first read"
+ * stays in the fetch halves -- an apply is only ever called with a body Firebase actually returned. Core 0 only. */
+static void fbApplyLogRequest(JsonVariantConst v) {
   static int64_t lastAt = -1;
   static bool primed = false;
-  if (millis() - lastPollMs < FB_LOGREQ_POLL_MS) return;     // every 30 s (10 s on 17-18 Nov f; LINK PACE table)
+  if (v.isNull()) { primed = true; return; }                // nothing stored: the first write is new
+  int64_t at = v["at"] | (int64_t)-1;
+  long day = v["day"] | 0L;
+  if (primed && at > 0 && at != lastAt && day >= 20200101L && day <= 20991231L) webLogReqStamp = day;
+  primed = true; lastAt = at;
+}
+
+static void firebasePollLogRequest() {
+  static unsigned long lastPollMs = 0;
+  // Every 30 s while a page watches (10 s on 17-18 Nov f), every 60 s while nobody does, at once when a page starts
+  // watching (QUIET POLLS, 26 Nov 2026).
+  if (!fbPollNowLogReq &&
+      millis() - lastPollMs < quietPollLogReqMs(fbWatchedNow(), FB_LOGREQ_POLL_MS, FB_LOGREQ_QUIET_POLL_MS)) return;
+  fbPollNowLogReq = false;
   lastPollMs = millis();
   String base; bool enabled;
   xSemaphoreTake(netMux, portMAX_DELAY); base = fbUrl; enabled = firebaseEnabled; xSemaphoreGive(netMux);
@@ -9725,14 +10886,14 @@ static void firebasePollLogRequest() {
   String resp = (code > 0) ? fbHttp.getString() : "";
   if (code != 200) resp = "";
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
-  if (code != 200 || resp.length() == 0 || resp == "null") { primed = true; return; }
+  if (code == 401) { fbDb401(resp, "logRequest"); return; }
+  // BUG FIX 3 (26 Nov 2026): a failed read is not a first read. It primed too, so after a restart whose first read was
+  // lost, the request left in Firebase from long ago counted as new at the next read and that day's log went up again.
+  if (code != 200) return;
+  if (resp.length() == 0 || resp == "null") { fbApplyLogRequest(JsonVariantConst()); return; }
   StaticJsonDocument<192> doc;
   if (deserializeJson(doc, resp)) return;
-  int64_t at = doc["at"] | (int64_t)-1;
-  long day = doc["day"] | 0L;
-  if (primed && at > 0 && at != lastAt && day >= 20200101L && day <= 20991231L) webLogReqStamp = day;
-  primed = true; lastAt = at;
+  fbApplyLogRequest(doc.as<JsonVariantConst>());
 }
 
 /* =============================================================================
@@ -9766,13 +10927,40 @@ void firebaseRemoteExerciseDone(const char *status, const char *detail) {
  * The lease is refreshed only when `seq` CHANGES, so a stale want:true left behind by a closed
  * browser stops refreshing and expires on its own. ESP1 keeps the deadline in millis(), so no clock
  * agreement with the browser is needed. */
+/* The apply half -- see fbApplyLogRequest. BUG FIX 2 (23 Nov 2026): the first read after a start only records seq.
+ * webManualSeq starts at -1, so ANY stored seq counted as a new keep-alive: a want:true left by a browser that died
+ * (phone killed, tab crashed) gave the website Manual/Test for a minute after every restart, with nobody at the page
+ * (LCD banner, scheduled runs held). A page that really is asking sends a new seq every 20 s, so it gets the hold at its
+ * next keep-alive. */
+static void fbApplyManual(JsonVariantConst v) {
+  static bool primed = false;
+  if (v.isNull()) { primed = true; return; }                // nothing stored: the first write is new
+  // Must read as int64_t, not long/int: `v["seq"] | -1` returns the literal default whenever the
+  // stored value does not fit the requested type (ArduinoJson's is<T>()-gated `|` operator, not a
+  // truncating cast) -- and a JS Date.now() value never fits a 32-bit long, so a 32-bit read here
+  // silently came back exactly -1 on every single poll, so `seq` always equalled the initial
+  // webManualSeq and webManualPing was never set, leaving webManualTick() stuck taking its "not
+  // held, no new ping" early return forever. This is why
+  // Proceed never lit up even though the page's write to /irrigation/manual was correct the whole time.
+  int64_t seq = v["seq"] | (int64_t)-1;
+  bool want = v["want"] | false;
+  webManualReq = want;                                 // core 1 applies it (grant/refuse/release)
+  if (!primed) { primed = true; webManualSeq = seq; return; }   // BUG FIX 2: an old request is not a new keep-alive
+  if (seq != webManualSeq) { webManualSeq = seq; webManualPing = true; }
+}
+
 static void firebasePollManual() {
   // Throttled to the same cadence as the command poll. netTask loops every 500 ms, so without this
   // the hold node was fetched twice a SECOND -- roughly 173k requests a day, competing with the
   // uploads on the same socket and keeping the radio awake on a battery rig. A 60 s lease pinged
   // every 20 s needs nothing faster than this.
   static unsigned long lastManualPollMs = 0;
-  if (millis() - lastManualPollMs < FIREBASE_COMMAND_POLL_MS) return;
+  // QUIET POLLS (26 Nov 2026): every 3 s while a page watches or the hold is on, every FB_MANUAL_QUIET_POLL_MS otherwise
+  // (only an open page asks), at once when a page starts watching. webManualHeld(): one aligned 32-bit value core 1 writes.
+  if (!fbPollNowManual &&
+      millis() - lastManualPollMs < quietPollManualMs(fbWatchedNow(), webManualHeld(), FIREBASE_COMMAND_POLL_MS,
+                                                      FB_MANUAL_QUIET_POLL_MS)) return;
+  fbPollNowManual = false;
   lastManualPollMs = millis();
   String base; bool enabled;
   xSemaphoreTake(netMux, portMAX_DELAY); base = fbUrl; enabled = firebaseEnabled; xSemaphoreGive(netMux);
@@ -9783,31 +10971,41 @@ static void firebasePollManual() {
   String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the reused socket
   if (code != 200) resp = "";
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
-  if (code != 200 || resp.length() == 0 || resp == "null") return;
-
+  if (code == 401) { fbDb401(resp, "manual"); return; }
+  if (code != 200) return;
+  if (resp.length() == 0 || resp == "null") { fbApplyManual(JsonVariantConst()); return; }
   StaticJsonDocument<192> doc;
   if (deserializeJson(doc, resp)) return;              // malformed -> leave the hold exactly as it is
-  // Must read as int64_t, not long/int: `doc["seq"] | -1` returns the literal default whenever the
-  // stored value does not fit the requested type (ArduinoJson's is<T>()-gated `|` operator, not a
-  // truncating cast) -- and a JS Date.now() value never fits a 32-bit long, so a 32-bit read here
-  // silently came back exactly -1 on every single poll, so `seq` always equalled the initial
-  // webManualSeq and webManualPing was never set, leaving webManualTick() stuck taking its "not
-  // held, no new ping" early return forever. This is why
-  // Proceed never lit up even though the page's write to /irrigation/manual was correct the whole time.
-  int64_t seq = doc["seq"] | (int64_t)-1;
-  bool want = doc["want"] | false;
-  webManualReq = want;                                 // core 1 applies it (grant/refuse/release)
-  if (seq != webManualSeq) { webManualSeq = seq; webManualPing = true; }
+  fbApplyManual(doc.as<JsonVariantConst>());
 }
 
 // irrigation/viewer/refreshAt (a server timestamp, written by the dashboard's Refresh button and when a page opens). Only
-// a CHANGE counts -- ESP1's clock is not Firebase's, so the value is never compared with a time. viewer/at is ignored since
-// 18 Nov 2026 g (it set the "watched" pace). Core 0 only: it sets a plain flag that the same netTask loop reads.
-static void firebasePollViewer() {
-  static unsigned long lastPollMs = 0;
+// a CHANGE counts -- ESP1's clock is not Firebase's, so the value is never compared with a time. viewer/at was ignored
+// from 18 Nov 2026 g; since 23 Nov 2026 (LIVE) a page on screen beats it every 30 s and a change sets the live pace
+// (live_watch.h). Core 0 only: it sets plain values that the same netTask loop (and, read-only, core 1) reads.
+/* The apply half -- see fbApplyLogRequest. BUG FIX 3 (26 Nov 2026): nothing stored yet (a new or cleared database) is a
+ * first read too, as in fbApplyManual(): the first refreshAt and the first `at` a page writes are then new. Before, the
+ * first of each only primed: the first page to open waited one more beat (30 s) for the live pace, and its first Refresh
+ * went unanswered. Found by running this firmware against the website on a PC (Website_Dev\real-firmware). */
+static void fbApplyViewer(JsonVariantConst v) {
   static int64_t lastRefresh = -1;
   static bool primed = false;
+  if (v.isNull()) {
+    primed = true; lastRefresh = -1;
+    liveWatchSeen(fbLiveWatch, -1, millis());
+    fbWatchSeenMs = fbLiveWatch.seenMs;
+    return;
+  }
+  int64_t rf = v["refreshAt"] | (int64_t)-1;                // int64: a JS timestamp (see fbApplyManual)
+  if (primed && rf > 0 && rf != lastRefresh) fbRefreshPending = true;
+  primed = true; lastRefresh = rf;
+  // LIVE (23 Nov 2026): a page on screen writes viewer/at every 30 s; a change means someone watches (live_watch.h).
+  liveWatchSeen(fbLiveWatch, v["at"] | (int64_t)-1, millis());
+  fbWatchSeenMs = fbLiveWatch.seenMs;
+}
+
+static void firebasePollViewer() {
+  static unsigned long lastPollMs = 0;
   if (millis() - lastPollMs < FB_VIEWER_POLL_MS) return;
   lastPollMs = millis();
   String base; bool enabled;
@@ -9819,13 +11017,12 @@ static void firebasePollViewer() {
   String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the reused socket
   if (code != 200) resp = "";
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
-  if (code != 200 || resp.length() == 0 || resp == "null") return;
+  if (code == 401) { fbDb401(resp, "viewer"); return; }
+  if (code != 200) return;
+  if (resp.length() == 0 || resp == "null") { fbApplyViewer(JsonVariantConst()); return; }
   StaticJsonDocument<192> doc;
   if (deserializeJson(doc, resp)) return;
-  int64_t rf = doc["refreshAt"] | (int64_t)-1;              // int64: a JS timestamp (see PollManual)
-  if (primed && rf > 0 && rf != lastRefresh) fbRefreshPending = true;
-  primed = true; lastRefresh = rf;
+  fbApplyViewer(doc.as<JsonVariantConst>());
 }
 
 /* Web hold-to-run (2026-09-10, Website Manual/Test tab, mousedown/mouseup) -- irrigation/testHold =
@@ -9840,10 +11037,41 @@ static void firebasePollViewer() {
  * the ESP2 UART, sysState/uiMode) with no lock; pulseTick() (core 1, runs every loop()) is the only
  * place that reads these scalars and performs the actual arm/release -- same split this file already
  * uses for firebasePollManual()/webManualTick(). */
+/* The apply half -- see fbApplyLogRequest. BUG FIX 2 (23 Nov 2026): the first read after a start only records seq, as in
+ * fbApplyManual(). testHoldSeq starts at -1, so a want:true left behind (a browser that lost its link mid-press before
+ * Firebase wrote its release) started that relay right after ESP1 restarted, until the 4 s browser timeout, with nobody
+ * at the page. A real press refreshes seq every 1.2 s, so it arms at the next refresh.
+ * Core 0 only, and it must ONLY write the three plain scalars (testHoldReqWant/Bit/Fresh) -- see the block comment
+ * above firebasePollTestHold() for why. */
+static void fbApplyTestHold(JsonVariantConst v) {
+  static bool primed = false;
+  if (v.isNull()) { primed = true; return; }                // nothing stored: the first write is new
+  int64_t seq = v["seq"] | (int64_t)-1;
+  bool want = v["want"] | false;
+  const char *bit = v["bit"] | "";
+  if (!primed) { primed = true; testHoldSeq = seq; return; }      // BUG FIX 2: an old write is not a press
+  if (seq == testHoldSeq) return;                      // no new write since last poll -- nothing to do
+  testHoldSeq = seq;
+
+  if (want) testHoldLastFreshMs = millis();   // plain unsigned long, same cross-core convention as esp2WarmupMs etc.
+  testHoldReqWant = want;
+  strncpy(testHoldReqBit, bit, sizeof(testHoldReqBit) - 1);
+  testHoldReqBit[sizeof(testHoldReqBit) - 1] = '\0';
+  testHoldReqFresh = true;                    // pulseTick() (core 1) picks this up next loop() iteration
+}
+
 static void firebasePollTestHold() {
   static unsigned long lastPollMs = 0;
   // puHoldMode is a plain bool written by core 1; a stale read only shifts one poll by a cadence step.
-  unsigned long pollMs = puHoldMode ? TEST_HOLD_POLL_MS : FIREBASE_COMMAND_POLL_MS;
+  // LINK FIX (20 Nov 2026): every FB_TESTHOLD_IDLE_POLL_MS while Manual/Test is neither held nor asked for and no hold
+  // is on: the website offers its hold buttons only after ESP1 grants Manual/Test (webManualUntilMs: one aligned 32-bit
+  // value written by core 1, webManualReq by this task), so nothing is missed.
+  // QUIET POLLS (26 Nov 2026): and every FB_TESTHOLD_QUIET_POLL_MS while no page watches. Manual/Test only ASKED for
+  // (webManualReq) no longer counts: the buttons appear only after the grant, and a request left in Firebase by a browser
+  // that died kept this at 3 s for good.
+  unsigned long pollMs = quietPollTestHoldMs(fbWatchedNow(), puHoldMode, webManualHeld(), testHoldReqWant,
+                                             TEST_HOLD_POLL_MS, FIREBASE_COMMAND_POLL_MS, FB_TESTHOLD_IDLE_POLL_MS,
+                                             FB_TESTHOLD_QUIET_POLL_MS);
   if (millis() - lastPollMs < pollMs) return;
   lastPollMs = millis();
   String base; bool enabled;
@@ -9855,22 +11083,96 @@ static void firebasePollTestHold() {
   String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the reused socket
   if (code != 200) resp = "";
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
-  if (code != 200 || resp.length() == 0 || resp == "null") return;
-
+  if (code == 401) { fbDb401(resp, "testHold"); return; }
+  if (code != 200) return;
+  if (resp.length() == 0 || resp == "null") { fbApplyTestHold(JsonVariantConst()); return; }
   StaticJsonDocument<192> doc;
   if (deserializeJson(doc, resp)) return;
-  int64_t seq = doc["seq"] | (int64_t)-1;
-  bool want = doc["want"] | false;
-  const char *bit = doc["bit"] | "";
-  if (seq == testHoldSeq) return;                      // no new write since last poll -- nothing to do
-  testHoldSeq = seq;
+  fbApplyTestHold(doc.as<JsonVariantConst>());
+}
 
-  if (want) testHoldLastFreshMs = millis();   // plain unsigned long, same cross-core convention as esp2WarmupMs etc.
-  testHoldReqWant = want;
-  strncpy(testHoldReqBit, bit, sizeof(testHoldReqBit) - 1);
-  testHoldReqBit[sizeof(testHoldReqBit) - 1] = '\0';
-  testHoldReqFresh = true;                    // pulseTick() (core 1) picks this up next loop() iteration
+// The last rows handed to core 1, or refused as expired (LINK FIX, 20 Nov 2026), so a row whose status hasn't reached
+// Firebase yet is never handled twice. netTask (core 0) only.
+const uint8_t  FB_CMD_SEEN_N = 16;
+static char    fbCmdSeenIds[FB_CMD_SEEN_N][48];
+static uint8_t fbCmdSeenNext = 0;
+static bool fbCmdSeen(const char *id) {
+  for (uint8_t i = 0; i < FB_CMD_SEEN_N; i++) if (fbCmdSeenIds[i][0] && !strcmp(fbCmdSeenIds[i], id)) return true;
+  return false;
+}
+static void fbCmdRemember(const char *id) {
+  strlcpy(fbCmdSeenIds[fbCmdSeenNext], id, sizeof(fbCmdSeenIds[0]));
+  fbCmdSeenNext = (uint8_t)((fbCmdSeenNext + 1) % FB_CMD_SEEN_N);
+}
+// BUG FIX 2 (23 Nov 2026): a row ESP1 may handle has a key shaped like the website's push() keys (20 characters of
+// - _ 0-9 A-Z a-z), short enough for every buffer it is copied into. Any other key was cut short in those copies: its
+// status went to ANOTHER path (a stray row), the real row stayed "queued", and fbCmdSeen() never matched it, so it was
+// handed to core 1 again on every poll (a REBOOT esp1 under such a key restarted ESP1 for good: the boot guard compared
+// the cut-short id too). Such a row can only be written on purpose, so it is never run, refused or written to.
+static bool fbCmdKeyOk(const char *k) {
+  size_t n = 0;
+  for (; k[n]; n++) {
+    char c = k[n];
+    if (n >= 23 || !(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
+  }
+  return n > 0;
+}
+
+/* LINK FIX 2 (27 Nov 2026, ported here 2 Dec 2026): irrigation/logRequest, manual, testHold and viewer in ONE request.
+ * Firebase sorts a node's children by key, so one keyed range over irrigation (logRequest..viewer) returns exactly those
+ * four (~200 B) -- see FB_SMALL_QUERY in fb_link.h. That replaces four separate polls, so the Refresh button, "Upload
+ * from the rig" and the hold buttons are all read at the same cadence for the price of one request.
+ *
+ * It needs the rule on irrigation that allows exactly this query to the device account (firebase-rules.json). Until that
+ * rule is deployed Firebase answers 401 "Permission denied" (or 400): ESP1 then reads the four nodes one by one, each at
+ * its own quiet cadence exactly as before, and tries the single request again every FB_SMALL_RETRY_MS. Diagnostics shows
+ * which is in force (firebase.smallReads: "one" or "four"). Core 0 (netTask) only. */
+static void firebasePollSmall() {
+  static unsigned long smallOffMs = 0;
+  if (!fbSmallOne && millis() - smallOffMs >= FB_SMALL_RETRY_MS) fbSmallOne = true;
+  if (!fbSmallOne) {                                       // one by one, each at its own pace (as before LINK FIX 2)
+    firebasePollManual();
+    firebasePollTestHold();
+    firebasePollViewer();
+    firebasePollLogRequest();
+    return;
+  }
+  static unsigned long lastPollMs = 0;
+  // 1 s during a hold-to-run press, 3 s while a page watches, FB_SMALL_QUIET_POLL_MS while nobody does (live_watch.h,
+  // host-tested: the quiet value must stay at the old viewer poll's 6 s or a page opening is noticed later).
+  unsigned long every = smallPollMs(fbWatchedNow(), puHoldMode, TEST_HOLD_POLL_MS, FIREBASE_COMMAND_POLL_MS,
+                                    FB_SMALL_QUIET_POLL_MS);
+  if (fbPollNowManual || fbPollNowLogReq) every = 0;        // a page just started watching: read at once (QUIET POLLS)
+  if (millis() - lastPollMs < every) return;
+  fbPollNowManual = false; fbPollNowLogReq = false;
+  lastPollMs = millis();
+  String base; bool enabled;
+  xSemaphoreTake(netMux, portMAX_DELAY); base = fbUrl; enabled = firebaseEnabled; xSemaphoreGive(netMux);
+  if (!enabled || base.length() < 8 || WiFi.status() != WL_CONNECTED) return;
+  if (!fbEnsureToken()) return;
+  if (!fbBegin(fbBuildUrl(base, "/irrigation.json", FB_SMALL_QUERY))) return;
+  int code = fbHttp.GET();
+  String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the reused socket
+  fbHttp.end();
+  if (code == 401 && !fbDbDenied(resp.c_str())) { fbDb401(resp, "small"); return; }   // the token: renewed
+  if (code == 400 || code == 401) {                        // the deployed rules don't allow it (yet): one by one
+    fbSmallOne = false; smallOffMs = nzMs(millis());
+    if (!fbPollErrLogPending) {
+      snprintf(fbPollErrLog, sizeof(fbPollErrLog), "SMALL|http=%d|rule for one request not deployed, 4 requests", code);
+      fbPollErrLogPending = true;                          // core 1 logs it (no String from core 0)
+    }
+    return;
+  }
+  if (code != 200 || resp.length() == 0 || resp.length() > FB_SMALL_MAX_BYTES) return;
+  linkRescueNoteOk();                                      // PLAN B: the link works (link_rescue.h)
+  StaticJsonDocument<768> doc;                             // the four nodes: ~200 B, ~20 members
+  if (deserializeJson(doc, resp)) return;
+  if (!doc.isNull() && !doc.is<JsonObject>()) return;      // "null": none of the four exists (yet)
+  JsonVariantConst all = doc.as<JsonVariantConst>();
+  fbApplyLogRequest(all["logRequest"]);
+  fbApplyManual(all["manual"]);
+  fbApplyTestHold(all["testHold"]);
+  fbApplyViewer(all["viewer"]);
 }
 
 static void firebasePollCommands() {
@@ -9894,13 +11196,63 @@ static void firebasePollCommands() {
   // window has to outlast a burst of clicks. Anything that scrolls out of it is never seen and stays
   // "queued" forever -- the same invisible-loss failure this whole change exists to remove, just at a
   // higher threshold. 10 nodes is ~550 B filtered, comfortably inside the 2048 B document.
-  if (!fbBegin(fbBuildUrl(base, "/irrigation/commands.json", "&orderBy=%22%24key%22&limitToLast=10"))) return;
+  // LINK FIX (20 Nov 2026): first only WHETHER anything waits, through Firebase's index on status (firebase-rules.json,
+  // irrigation/commands ".indexOn": ["status"]): with nothing waiting -- nearly every poll -- that is a 2-byte "{}"
+  // instead of the newest 10 whole rows (2,300 B every 3 s on 20 Nov: 375 rows in the node). Only when a row waits does
+  // ESP1 fetch the 10-row window as 18h did and run from THAT: a row still runs only while it is among the newest 10,
+  // what the website's Command status is built around. Waiting rows outside the window are refused below (two
+  // EMERGENCY_STOPs of 18 Aug 2026 were still "queued" on 20 Nov: 18h never saw them, and they must never fire now).
+  // Until the index is in the deployed rules Firebase answers 400 ("Index not defined"): then the 18h window every
+  // poll, and the index is tried again every FB_CMD_INDEX_RETRY_MS.
+  static bool          cmdByStatus = true;
+  static unsigned long cmdByStatusOffMs = 0;
+  if (!cmdByStatus && millis() - cmdByStatusOffMs >= FB_CMD_INDEX_RETRY_MS) cmdByStatus = true;
+  const bool byStatus = cmdByStatus;
+  const char *WINDOW_QUERY = "&orderBy=%22%24key%22&limitToLast=10";
+  if (!fbBegin(fbBuildUrl(base, "/irrigation/commands.json",
+                          byStatus ? "&orderBy=%22status%22&equalTo=%22queued%22&limitToFirst=10" : WINDOW_QUERY))) return;
   int code = fbHttp.GET();
   String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the reused socket
   if (code != 200) resp = "";
   fbHttp.end();
-  if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
+  if (code == 200) linkRescueNoteOk();                     // PLAN B: the link works (link_rescue.h)
+  if (code == 401) { fbDb401(resp, "commands"); return; }  // LINK FIX 2: the token -> renewed; the rules -> kept
+  if (byStatus && code == 400) {                           // no index on status (yet): the 10-row window from the next poll
+    cmdByStatus = false; cmdByStatusOffMs = nzMs(millis());
+    if (!fbPollErrLogPending) {
+      strlcpy(fbPollErrLog, "commands: no status index in the rules, 10-row window", sizeof(fbPollErrLog));
+      fbPollErrLogPending = true;                          // core 1 logs it (no String from core 0)
+    }
+    return;
+  }
   if (code != 200 || resp.length() == 0 || resp == "null") return;
+
+  // The waiting rows the status query named (LINK FIX), then the 18h window to run from.
+  char    waiting[10][24];
+  uint8_t nWaiting = 0;
+  if (byStatus) {
+    if (resp == "{}") return;                              // nothing waits: the usual answer
+    {
+      StaticJsonDocument<64> wf;
+      wf["*"]["status"] = true;
+      StaticJsonDocument<1024> wd;
+      if (deserializeJson(wd, resp, DeserializationOption::Filter(wf)) || !wd.is<JsonObject>()) return;
+      for (JsonPair item : wd.as<JsonObject>()) {
+        if (nWaiting >= 10) break;
+        if (!fbCmdKeyOk(item.key().c_str())) continue;     // BUG FIX 2: never cut short into waiting[] (fbCmdKeyOk)
+        if (String(item.value()["status"] | "") != "queued") continue;
+        strlcpy(waiting[nWaiting++], item.key().c_str(), sizeof(waiting[0]));
+      }
+    }
+    if (!nWaiting) return;
+    if (!fbBegin(fbBuildUrl(base, "/irrigation/commands.json", WINDOW_QUERY))) return;
+    code = fbHttp.GET();
+    resp = (code > 0) ? fbHttp.getString() : "";
+    if (code != 200) resp = "";
+    fbHttp.end();
+    if (code == 401) { fbDb401(resp, "commands"); return; }
+    if (code != 200 || resp.length() == 0 || resp == "null") return;
+  }
 
   // Filter: we only ever read these four fields, so ArduinoJson can skip the rest of the
   // document instead of allocating it. Keeps this off the netTask stack (was 6 KB in the fork).
@@ -9938,11 +11290,12 @@ static void firebasePollCommands() {
   pf["thWet"] = true; pf["thRes"] = true;          // SET_THRESH: Too wet + the reservoir pause (2026-11-18)
   pf["vMin"] = true; pf["vMax"] = true;            // SET_AC_VOLT: the AC supply window (2026-11-14)
   pf["aMin10"] = true; pf["aMax10"] = true;        // SET_AC_AMP: the AC pump current limits (2026-11-16)
+  pf["version"] = true;                            // FW_UPDATE: the version to install (CLOUD OTA, 3 Dec 2026)
 
   // A filter that did not fit would silently drop keys; say so loudly instead of mis-parsing.
   if (filter.overflowed()) {
     static unsigned long lastFiltLogMs = 0;
-    if (millis() - lastFiltLogMs > 60000) {
+    if (!fbPollErrLogPending && millis() - lastFiltLogMs > 60000) {   // BUG FIX 2: only while core 1 isn't copying it
       lastFiltLogMs = millis();
       strlcpy(fbPollErrLog, "filter overflow -- payload keys dropped", sizeof(fbPollErrLog));
       fbPollErrLogPending = true;                             // core 1 logs it (no String from core 0)
@@ -9958,7 +11311,7 @@ static void firebasePollCommands() {
   DeserializationError de = deserializeJson(doc, resp, DeserializationOption::Filter(filter));
   if (de) {
     static unsigned long lastParseLogMs = 0;                  // dedupe: this path polls every 3 s
-    if (millis() - lastParseLogMs > 60000) {
+    if (!fbPollErrLogPending && millis() - lastParseLogMs > 60000) {   // BUG FIX 2: only while core 1 isn't copying it
       lastParseLogMs = millis();
       snprintf(fbPollErrLog, sizeof(fbPollErrLog), "parse %s|body=%uB", de.c_str(), (unsigned)resp.length());
       fbPollErrLogPending = true;                             // core 1 logs it (no String from core 0)
@@ -9967,7 +11320,27 @@ static void firebasePollCommands() {
   }
   if (!doc.is<JsonObject>()) return;
 
+  // LINK FIX (20 Nov 2026): a row the status query named that is NOT in the window is older than the newest 10 -- 18h
+  // never saw such a row, so it never ran and never will. It is refused, so it can't fire long after the fact if the
+  // window ever moves, and can't fill the status query's 10 places. A few per poll (fbStatusQueue holds 8); fbCmdSeen
+  // keeps one from being refused twice while its status is on the way.
+  for (uint8_t i = 0; i < nWaiting; i++) {
+    if (doc.containsKey(waiting[i]) || fbCmdSeen(waiting[i])) continue;
+    if (uxQueueSpacesAvailable(fbStatusQueue) < 4) break;
+    FirebaseCommandStatus x = {};
+    strlcpy(x.id, waiting[i], sizeof(x.id));
+    strlcpy(x.status, "rejected", sizeof(x.status));
+    strlcpy(x.detail, "expired: waited too long, not run", sizeof(x.detail));
+    if (xQueueSend(fbStatusQueue, &x, 0) == pdTRUE) fbCmdRemember(waiting[i]);
+  }
+
+  // LINK FIX (20 Nov 2026): the OLDEST waiting row first -- push keys sort by time, and Firebase's REST answer to a query
+  // has no guaranteed order -- and never a row this ESP1 already handed to core 1 (fbCmdSeen): its "received" stays in
+  // fbStatusQueue until Firebase confirms it, and 18h handed such a row over a second time when that write failed and the
+  // next poll worked (a second pump test from one click).
+  const char *oldest = nullptr;
   for (JsonPair item : doc.as<JsonObject>()) {
+    if (!fbCmdKeyOk(item.key().c_str())) continue;         // BUG FIX 2: see fbCmdKeyOk
     JsonObject req = item.value().as<JsonObject>();
     if (String(req["status"] | "") != "queued") continue;
     // Bootloop guard, second half. A REBOOT esp1 whose "completed" PATCH never landed comes back
@@ -9983,6 +11356,14 @@ static void firebasePollCommands() {
       xQueueSend(fbStatusQueue, &done, 0);
       continue;
     }
+    if (fbCmdSeen(item.key().c_str())) continue;
+    if (!oldest || strcmp(item.key().c_str(), oldest) < 0) oldest = item.key().c_str();
+  }
+  if (!oldest) return;
+
+  for (JsonPair item : doc.as<JsonObject>()) {
+    if (strcmp(item.key().c_str(), oldest) != 0) continue;
+    JsonObject req = item.value().as<JsonObject>();
     FirebaseCommand c = {};
     strlcpy(c.id,   item.key().c_str(),          sizeof(c.id));
     strlcpy(c.type, req["type"] | "",            sizeof(c.type));
@@ -10081,11 +11462,14 @@ static void firebasePollCommands() {
     // SET_AC_AMP: both required, whole tenths of an amp (5 = 0.5 A); a decimal reads as absent and is refused.
     c.acAMin10 = req["payload"]["aMin10"] | -1;
     c.acAMax10 = req["payload"]["aMax10"] | -1;
+    // FW_UPDATE: copied as sent (one byte longer than a valid version, see FirebaseCommand.ver) and judged on core 1.
+    strlcpy(c.ver, req["payload"]["version"] | "", sizeof(c.ver));
     FirebaseCommandStatus ack = {};
     strlcpy(ack.id, c.id, sizeof(ack.id));
     // Mark it non-"queued" immediately, so the next poll cannot hand the same request to
     // core 1 twice and start two pump tests from one dashboard click.
     if (xQueueSend(fbCommandQueue, &c, 0) == pdTRUE) {
+      fbCmdRemember(c.id);                                 // LINK FIX: never handed over twice (see fbCmdSeen)
       strlcpy(ack.status, "received", sizeof(ack.status));
       strlcpy(ack.detail, "master validating", sizeof(ack.detail));
     } else {
@@ -10117,12 +11501,267 @@ static void firebaseFlushStatus() {
     if (!fbBegin(fbBuildUrl(base, path.c_str(), "&print=silent"))) return;
     fbHttp.addHeader("Content-Type", "application/json");
     int code = fbHttp.PATCH((uint8_t *)json.c_str(), json.length());     // by pointer (18 Nov 2026 h)
-    if (code > 0) fbHttp.getString();
+    String reply = (code > 0) ? fbHttp.getString() : String();           // drain, and classify a 401 below
     fbHttp.end();
-    if (code == 401) { xSemaphoreTake(netMux, portMAX_DELAY); fbIdToken = ""; xSemaphoreGive(netMux); fbTokenExpiryMs = 0; return; }
+    if (code == 401) { fbDb401(reply, "status"); return; }  // keeps it queued; the rules -> token kept
     if (code < 200 || code >= 300) return;                 // keep it queued and retry later
     xQueueReceive(fbStatusQueue, &u, 0);                   // confirmed delivered -> drop it
   }
+}
+
+/* =============================================================================
+ *  CLOUD OTA -- the download  (3 Dec 2026; policy in ota_update.h, CLAUDE.md Rule 6d)
+ * -----------------------------------------------------------------------------
+ *  netTask (core 0) only, one step per pass beside the log job: the report, the command polls and the status PATCHes
+ *  keep running between chunks, so an E-stop pressed mid-download is read within seconds -- and ends the download,
+ *  because the rig's side of the gate is judged again before every step.
+ *
+ *    MANIFEST   GET /firmware/manifest.json. It must name the version the FW_UPDATE asked for, add up (otaManifestOk),
+ *               fit the receiving slot, not be the running version, and the rig must still be fit (otaWhyNot, with the
+ *               heap measured now). Only then Update.begin() + setMD5(): the first moment anything is erased.
+ *    DOWNLOAD   GET /firmware/blob/<i>.json, streamed: body -> base64 -> Update.write(), never holding a chunk (there
+ *               is no block of heap for one beside a TLS session). A transfer cut off mid-chunk is fetched again and
+ *               resumed at the character it stopped at (OtaBody.skip); one that comes back wrong is fatal.
+ *    INSTALLED  Update.end() checked the size and the MD5 and made the new slot the boot slot. Core 1 restarts once
+ *               nothing is running.
+ *
+ *  Any failure: Update.abort(), the command row says why ("<REASON>: ..."), and the running image boots next time
+ *  exactly as before -- nothing is committed until the very last step. There is no rollback AFTER that step.
+ * ========================================================================== */
+const uint8_t       OTA_TRIES    = 6;                      // attempts at one step that get nowhere, before giving up
+const unsigned long OTA_RETRY_MS = 3000;                   // x the attempt: 3, 6, 9 ... s apart
+const unsigned long OTA_MAX_MS   = 20UL * 60UL * 1000UL;   // a whole update, request to commit
+
+static void otaLog(const char *fmt, ...) {                 // core 0 -> core 1 -> the SD log as ESP1,OTA,<text>
+  if (!otaLogQueue) return;
+  OtaLogLine l;
+  va_list ap; va_start(ap, fmt); vsnprintf(l.text, sizeof(l.text), fmt, ap); va_end(ap);
+  xQueueSend(otaLogQueue, &l, 0);                          // never block the network task; a full queue drops a line
+}
+static void otaStatus(const char *status, const char *detail) {   // the FW_UPDATE row, through the usual PATCH queue
+  if (!fbStatusQueue || !otaJob.id[0]) return;
+  FirebaseCommandStatus u = {};
+  strlcpy(u.id, otaJob.id, sizeof(u.id));
+  strlcpy(u.status, status, sizeof(u.status));
+  strlcpy(u.detail, detail, sizeof(u.detail));
+  xQueueSend(fbStatusQueue, &u, 0);
+}
+// Every way an update can end without installing. Nothing was committed, so the running image is untouched.
+static void otaFail(const char *detail) {
+  if (Update.isRunning()) Update.abort();                  // the other slot is left unbootable, never this one
+  strlcpy(otaLast, detail, sizeof(otaLast));
+  otaStatus("failed", detail);
+  otaLog("FAIL|%s|chunk=%u/%u|bytes=%lu", detail, (unsigned)otaJob.chunk, (unsigned)otaJob.m.chunks,
+         (unsigned long)otaJob.written);
+  otaPhase = OTA_JOB_IDLE;
+}
+static void otaFailBlock(OtaBlock b) {
+  char d[OTA_DETAIL_MAX + 1];
+  snprintf(d, sizeof(d), "%s: %s", otaBlockName(b), otaBlockHint(b));
+  otaFail(d);
+}
+// A step that got nowhere -- no answer, a dropped link, a chunk cut off: again in a moment, a few times, then give up.
+static void otaRetry(const char *what) {
+  if (++otaJob.tries > OTA_TRIES) {
+    char d[OTA_DETAIL_MAX + 1];
+    snprintf(d, sizeof(d), "NO_LINK: %s failed %u times", what, (unsigned)OTA_TRIES);
+    otaFail(d);
+    return;
+  }
+  otaJob.nextMs = nzMs(millis() + OTA_RETRY_MS * otaJob.tries);
+}
+
+/* Where a chunk's body goes. HTTPClient::writeToStream() hands it the body as it arrives -- after undoing a chunked
+ * transfer encoding -- and each byte goes body -> base64 -> Update.write() in pieces of at most 192 bytes. Returning
+ * less than it was given stops the transfer: that is how a void body or a flash write error ends it on the spot. */
+class OtaSink : public Stream {
+ public:
+  OtaBody     body;
+  bool        fatal = false;
+  const char *why   = "";
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t *buf, size_t n) override {
+    if (fatal) return 0;
+    uint8_t out[192 + 3];
+    size_t o = 0;
+    for (size_t i = 0; i < n && !fatal; i++) {
+      char ch;
+      int r = otaBodyPush(body, (char)buf[i], &ch);
+      if (r < 0) { fatal = true; why = "BAD_CHUNK: not the published text"; break; }
+      if (r == 0) continue;
+      uint8_t d[3], dn = 0;
+      if (!otaB64Push(otaJob.dec, ch, d, &dn)) { fatal = true; why = "BAD_CHUNK: not base64"; break; }
+      for (uint8_t k = 0; k < dn; k++) out[o++] = d[k];
+      if (o >= 192) { put(out, o); o = 0; }
+    }
+    if (!fatal && o) put(out, o);
+    return fatal ? 0 : n;
+  }
+  int  available() override { return 0; }
+  int  read() override { return -1; }
+  int  peek() override { return -1; }
+  void flush() override {}
+ private:
+  void put(uint8_t *p, size_t n) {
+    if (otaJob.written + n > otaJob.m.bytes) { fatal = true; why = "BAD_CHUNK: longer than the image"; return; }
+    if (Update.write(p, n) != n)            { fatal = true; why = "FLASH_WRITE: the write failed"; return; }
+    otaJob.written += (uint32_t)n;
+  }
+};
+
+static void otaManifestStep(const String &base, OtaConditions oc) {
+  if (!fbBegin(fbBuildUrl(base, "/firmware/manifest.json"))) { otaRetry("manifest"); return; }
+  int code = fbHttp.GET();
+  String resp = (code > 0) ? fbHttp.getString() : "";      // read error bodies too: an unread one poisons the socket
+  fbHttp.end();
+  if (code == 401) {
+    fbDb401(resp, "firmware");                             // the token -> renewed; the rules -> kept, and counted
+    if (fbDbDenied(resp.c_str())) { otaFail("DENIED: this uid may not read /firmware"); return; }
+    otaRetry("manifest"); return;
+  }
+  if (code != 200) { otaRetry("manifest"); return; }
+  resp.trim();
+  if (!resp.length() || resp == "null") { otaFail("NOT_PUBLISHED: /firmware/manifest is empty"); return; }
+  // Only the five fields this needs: the manifest's free-text notes must not decide whether it parses.
+  StaticJsonDocument<128> f;
+  f["version"] = true; f["md5"] = true; f["bytes"] = true; f["chunks"] = true; f["chunkBytes"] = true;
+  StaticJsonDocument<384> d;
+  if (deserializeJson(d, resp, DeserializationOption::Filter(f)) || !d.is<JsonObject>()) {
+    otaFail("BAD_MANIFEST: not a JSON object"); return;
+  }
+  const char *ver = d["version"] | "";
+  const char *md5 = d["md5"] | "";
+  const uint32_t chunks = d["chunks"] | (uint32_t)0;
+  OtaManifest m;
+  otaManifestClear(m);
+  // Copied only when it fits whole: a string cut down to size could pass the checks as something it is not.
+  if (strlen(ver) < sizeof(m.version)) strlcpy(m.version, ver, sizeof(m.version));
+  if (strlen(md5) < sizeof(m.md5))     strlcpy(m.md5, md5, sizeof(m.md5));
+  m.bytes      = d["bytes"] | (uint32_t)0;
+  m.chunkBytes = d["chunkBytes"] | (uint32_t)0;
+  m.chunks     = chunks <= OTA_MAX_CHUNKS ? (uint16_t)chunks : 0;   // 0 fails otaManifestOk
+  if (strncmp(m.version, otaJob.want, OTA_VER_MAX) != 0) {
+    otaLog("NOT_PUBLISHED|want=%s|published=%.31s", otaJob.want, ver);
+    otaFail("NOT_PUBLISHED: /firmware holds another version"); return;
+  }
+  oc.heapFree = heap8Free(); oc.heapBlock = heap8Block(); // memory, judged now, with the session as it really is
+  const uint32_t part = otaPartBytes();
+  OtaBlock b = otaWhyNot(m, FW_VERSION, part, oc);
+  if (b != OTA_READY) {
+    otaLog("REFUSED|%s|bytes=%lu|chunks=%u|cb=%lu|part=%lu|heap=%lu/%lu", otaBlockName(b), (unsigned long)m.bytes,
+           (unsigned)m.chunks, (unsigned long)m.chunkBytes, (unsigned long)part,
+           (unsigned long)oc.heapFree, (unsigned long)oc.heapBlock);
+    otaFailBlock(b); return;
+  }
+  // The first moment anything is erased: Update.begin() claims the other app slot.
+  if (!Update.begin(m.bytes, U_FLASH)) {
+    char e[OTA_DETAIL_MAX + 1]; snprintf(e, sizeof(e), "FLASH_BEGIN: %s", Update.errorString()); otaFail(e); return;
+  }
+  if (!Update.setMD5(m.md5)) { otaFail("BAD_MANIFEST: the md5 was refused"); return; }
+  otaJob.m = m;
+  otaJob.chunk = 0; otaJob.used = 0; otaJob.tries = 0; otaJob.nextMs = 0;
+  otaJob.written = 0; otaJob.tenthSaid = 0;
+  otaB64Reset(otaJob.dec);
+  otaPhase = OTA_JOB_DOWNLOAD;
+  char s[OTA_DETAIL_MAX + 1]; snprintf(s, sizeof(s), "downloading 0/%u", (unsigned)m.chunks);
+  otaStatus("accepted", s);
+  otaLog("BEGIN|ver=%s|bytes=%lu|chunks=%u|cb=%lu|part=%lu|heap=%lu/%lu", m.version, (unsigned long)m.bytes,
+         (unsigned)m.chunks, (unsigned long)m.chunkBytes, (unsigned long)part,
+         (unsigned long)oc.heapFree, (unsigned long)oc.heapBlock);
+}
+
+static void otaChunkStep(const String &base) {
+  const OtaManifest &m = otaJob.m;
+  const uint16_t i = otaJob.chunk;
+  char path[40]; snprintf(path, sizeof(path), "/firmware/blob/%u.json", (unsigned)i);
+  if (!fbBegin(fbBuildUrl(base, path))) { otaRetry("chunk"); return; }
+  int code = fbHttp.GET();
+  if (code != 200) {
+    String r = (code > 0) ? fbHttp.getString() : "";       // drain: an unread body poisons the kept-alive socket
+    fbHttp.end();
+    if (code == 401) {
+      fbDb401(r, "firmware");
+      if (fbDbDenied(r.c_str())) { otaFail("DENIED: this uid may not read /firmware"); return; }
+    }
+    otaRetry("chunk"); return;
+  }
+  OtaSink sink;
+  otaBodyReset(sink.body, otaJob.used, otaChunkB64Len(m, i));
+  fbHttp.writeToStream(&sink);                             // its return is not needed: the sink's state says it all
+  fbHttp.end();
+  otaJob.used = otaBodyUsed(sink.body);
+  OtaChunkVerdict v = sink.fatal ? OTA_CHUNK_FATAL : otaChunkVerdict(sink.body, m, i);
+  // A body left unread -- abandoned by the sink, or cut off -- would poison the kept-alive socket for the next request.
+  if (v != OTA_CHUNK_OK) fbCloseSession();
+  if (sink.fatal) { otaFail(sink.why); return; }
+  if (v == OTA_CHUNK_FATAL) {
+    char e[OTA_DETAIL_MAX + 1]; snprintf(e, sizeof(e), "BAD_CHUNK: %u is not the published length", (unsigned)i);
+    otaFail(e); return;
+  }
+  if (v == OTA_CHUNK_RESUME) {
+    otaLog("RESUME|chunk=%u|at=%lu/%lu", (unsigned)i, (unsigned long)otaJob.used, (unsigned long)otaChunkB64Len(m, i));
+    otaRetry("chunk"); return;
+  }
+  linkRescueNoteOk();                                      // PLAN B: the link works (link_rescue.h)
+  otaJob.chunk++; otaJob.used = 0; otaJob.tries = 0; otaJob.nextMs = 0;
+  if (otaJob.chunk < m.chunks) {
+    const uint8_t tenth = (uint8_t)((uint32_t)otaJob.chunk * 10u / m.chunks);
+    if (tenth != otaJob.tenthSaid) {                       // the command row moves every tenth, not every chunk
+      otaJob.tenthSaid = tenth;
+      char s[OTA_DETAIL_MAX + 1]; snprintf(s, sizeof(s), "downloading %u/%u", (unsigned)otaJob.chunk, (unsigned)m.chunks);
+      otaStatus("accepted", s);
+    }
+    return;
+  }
+  // The whole image is in. Its size and the decoder's last quad first, then Update.end(): the MD5 of every byte
+  // written, and the commit -- the new slot becomes the boot slot. Past this line there is no going back.
+  if (!otaB64Complete(otaJob.dec) || otaJob.written != m.bytes) {
+    char e[OTA_DETAIL_MAX + 1];
+    snprintf(e, sizeof(e), "TRUNCATED: %lu of %lu bytes", (unsigned long)otaJob.written, (unsigned long)m.bytes);
+    otaFail(e); return;
+  }
+  if (!Update.end()) {
+    char e[OTA_DETAIL_MAX + 1]; snprintf(e, sizeof(e), "VERIFY: %s", Update.errorString()); otaFail(e); return;
+  }
+  otaPhase = OTA_JOB_INSTALLED;
+  snprintf(otaLast, sizeof(otaLast), "INSTALLED: %s", m.version);
+  otaStatus("completed", "installed; reboots once the rig is idle");
+  otaLog("INSTALLED|ver=%s|bytes=%lu|s=%lu", m.version, (unsigned long)m.bytes, (millis() - otaJob.startMs) / 1000UL);
+  otaRebootReq = true;                                     // core 1 restarts once nothing is running
+}
+
+static void otaJobStep() {
+  if (otaPhase == OTA_JOB_IDLE) {
+    OtaRequest r;
+    if (!otaReqQueue || xQueueReceive(otaReqQueue, &r, 0) != pdTRUE) return;
+    memset(&otaJob, 0, sizeof(otaJob));
+    strlcpy(otaJob.id, r.id, sizeof(otaJob.id));
+    strlcpy(otaJob.want, r.want, sizeof(otaJob.want));
+    otaJob.startMs = nzMs(millis());
+    otaPhase = OTA_JOB_MANIFEST;
+    otaLog("START|want=%s|running=%s|slotBytes=%lu", otaJob.want, FW_VERSION, (unsigned long)otaPartBytes());
+    return;                                                // the manifest is read on the next pass
+  }
+  if (otaPhase == OTA_JOB_INSTALLED) return;               // core 1 restarts into it once nothing is running
+  if (otaJob.nextMs && (long)(millis() - otaJob.nextMs) < 0) return;   // waiting out a retry
+  if (millis() - otaJob.startMs > OTA_MAX_MS) { otaFail("TIMEOUT: not finished in 20 minutes"); return; }
+
+  // The rig's side of the gate, as core 1 last wrote it (at most a second old).
+  OtaConditions oc;
+  portENTER_CRITICAL(&otaMux); oc = otaLocal; portEXIT_CRITICAL(&otaMux);
+  oc.busy      = false;                                    // this IS the update
+  oc.linkReady = WiFi.status() == WL_CONNECTED;
+  {
+    OtaBlock b = otaCondBlock(oc);                         // heap is "unlimited" here: it is judged before begin()
+    if (b == OTA_BLOCK_LINK) { otaRetry("Wi-Fi"); return; }   // a dropped link is waited out a little, not fatal at once
+    if (b != OTA_READY) { otaFailBlock(b); return; }
+  }
+  String base; bool enabled;
+  xSemaphoreTake(netMux, portMAX_DELAY); base = fbUrl; enabled = firebaseEnabled; xSemaphoreGive(netMux);
+  if (!enabled || base.length() < 8) { otaFail("NO_LINK: website sync is off"); return; }
+  if (!fbEnsureToken()) { otaRetry("sign-in"); return; }
+  if (otaPhase == OTA_JOB_MANIFEST) otaManifestStep(base, oc);
+  else                              otaChunkStep(base);
 }
 
 // Core 1: validate and dispatch. This is the ONLY place a remote request can touch the rig,
@@ -10131,6 +11770,15 @@ void firebaseCommandTick() {
   if (!fbCommandQueue) return;
   FirebaseCommand c;
   while (xQueueReceive(fbCommandQueue, &c, 0) == pdTRUE) {
+    // PLAN B (19 Nov 2026): the website's link ping, RECOVER {action:"ping"}. Answered quietly (no LCD, no SD row,
+    // no event, no report) with the rig's state, so the page needn't wait for the ~5 KB report. link_rescue.h.
+    if (linkRescueIsPing(c.type, c.arg)) {
+      char pong[sizeof(((FirebaseCommandStatus *)0)->detail)];
+      linkRescuePong(pong, sizeof(pong), stateLabel(sysState, actuationsDisabled), webManualState,
+                     heap8Block(), millis() / 1000UL);
+      firebaseQueueStatus(c.id, "completed", pong);
+      continue;
+    }
     // ---- FORCE_RUN: operator-specified irrigation/fertigation -------------------------------
     // Unlike the other remote commands this actuates a REAL run, so every input is bounded here on
     // the control core before anything is sent. "Force" overrides the schedule window, the soil
@@ -10330,6 +11978,7 @@ void firebaseCommandTick() {
       esp2WarmupMs = millis();               // prime reference (TEST_PRIME_MS)
       puArmMs = millis();
       puPhase = PU_ARM; testServoDoneRow = -1; puServoFailWhy[0] = '\0';
+      wlPulseStarting(row);                  // this column is about to get water with no run behind it
       setState(TEST_MODE);                   // stops controlTick/exerciseTick starting a run underneath
       firebaseQueueStatus(c.id, "accepted", (String("pulse ") + c.arg + " for " + secs + "s").c_str());
       logEvent("FIREBASE", "CMD", String("PULSE|") + c.arg + "|" + secs + "s");
@@ -10675,6 +12324,32 @@ void firebaseCommandTick() {
       continue;
     }
 
+    // ---- FW_UPDATE { version }: install the firmware published at /firmware (CLOUD OTA, 3 Dec 2026). The rig's side of
+    // the gate is judged HERE, at once, so pressing the button mid-run says why before a single request is made. netTask
+    // judges it again with the manifest in hand, and again before every chunk; nothing is erased before both say yes.
+    // Owner accounts only (RTDB rules). There is no rollback on this bootloader (Rule 6d): everything refuses rather
+    // than recovers.
+    if (!strcmp(c.type, "FW_UPDATE")) {
+      if (!otaVersionOk(c.ver)) {
+        firebaseQueueStatus(c.id, "rejected", "payload.version is missing or not valid");
+        logEvent("FIREBASE", "REJECT", "FW_UPDATE|NO_VERSION"); continue;
+      }
+      OtaBlock b = !strncmp(c.ver, FW_VERSION, OTA_VER_MAX) ? OTA_BLOCK_SAME : otaCondBlock(otaLocalConds());
+      if (b == OTA_READY && (uiMode != UI_DATA || editConfirm)) b = OTA_BLOCK_STATE;   // someone is at the LCD
+      OtaRequest r = {};
+      strlcpy(r.id, c.id, sizeof(r.id)); strlcpy(r.want, c.ver, sizeof(r.want));
+      if (b == OTA_READY && (!otaReqQueue || xQueueSend(otaReqQueue, &r, 0) != pdTRUE)) b = OTA_BLOCK_BUSY;
+      if (b != OTA_READY) {
+        char why[OTA_DETAIL_MAX + 1];
+        snprintf(why, sizeof(why), "%s: %s", otaBlockName(b), otaBlockHint(b));
+        firebaseQueueStatus(c.id, "rejected", why);
+        logEvent("FIREBASE", "REJECT", String("FW_UPDATE|") + otaBlockName(b)); continue;
+      }
+      logEvent("FIREBASE", "CMD", String("FW_UPDATE|") + c.ver);
+      firebaseQueueStatus(c.id, "accepted", "reading the published firmware");
+      continue;
+    }
+
     if (!strcmp(c.type, "REBOOT")) {
       if (!strcmp(c.arg, "nano")) {
         if (levelRelayActive() || servoReqActive) {     // mid-pump: the Nano is the overflow watch and the servo
@@ -10777,17 +12452,27 @@ void firebaseCommandTick() {
 void firebaseLogTick() {
   // Auth failures land in the CSV so you can reproduce the fault with the portal CLOSED
   // (the only state in which Firebase is actually attempted) and read the reason afterwards.
+  // BUG FIX 2 (23 Nov 2026): all three as fbReplyLog always was -- copied BEFORE the flag clears, and core 0 writes the
+  // buffer only while the flag is clear. The auth and poll ones cleared first, so core 0 could rewrite the text mid-copy.
   if (fbAuthErrLogPending) {
-    fbAuthErrLogPending = false;
     logEvent("ESP1", "FBASE", String("AUTH|") + fbAuthErrLog);
+    fbAuthErrLogPending = false;
   }
   if (fbReplyLogPending) {                          // Firebase refused a report / its text was cleaned (18 Nov 2026 g)
     logEvent("ESP1", "FBASE", fbReplyLog);           // copied before the flag clears: core 0 writes only while it is clear
     fbReplyLogPending = false;
   }
   if (fbPollErrLogPending) {                        // command-poll diagnostics, deferred from core 0
-    fbPollErrLogPending = false;
     logEvent("FIREBASE", "POLL", fbPollErrLog);
+    fbPollErrLogPending = false;
+  }
+  if (fbSlotLogPending) {                           // THREE DEVICE ACCOUNTS: another slot holds the token now
+    logEvent("ESP1", "FBASE", fbSlotLog);
+    fbSlotLogPending = false;
+  }
+  {                                                 // CLOUD OTA: the download's milestones, from core 0
+    OtaLogLine l;
+    while (otaLogQueue && xQueueReceive(otaLogQueue, &l, 0) == pdTRUE) logEvent("ESP1", "OTA", l.text);
   }
   static int  lastState = -1;                       // -1 unknown, 0 fail, 1 ok
   static unsigned long lastLineMs = 0;              // 0 = none yet
@@ -10891,7 +12576,7 @@ bool supaUploadFile(const char *path, const char *objName) {
   // Close Firebase's kept-alive TLS session first, so only one is ever open (~40-50 KB each); its next
   // request simply re-handshakes. Then the same heap floor Firebase uses: a skipped upload just retries.
   fbResetTls();
-  if (heap8Free() < FB_TLS_MIN_FREE || heap8Block() < FB_TLS_MIN_BLOCK) { uploadHttp = -3; return false; }   // 18 Nov h
+  if (!fbTlsRoom()) { uploadHttp = -3; return false; }   // 18 Nov h; the TLS pool's floor since the link fix (20 Nov 2026)
 
   if (!sdTake(4000)) { uploadHttp = -1; return false; }            // SD busy (portal/summary) -> retry later
   File f = SD.open(path, FILE_READ);
@@ -11167,8 +12852,8 @@ static String portalAdminHtml(const String &msg) {            // the unlocked ad
     String why;
     if (!firebaseEnabled)           why = "Firebase is disabled (tick Enabled above)";
     else if (fApiKey.length() < 8)  why = "no Web API key set";
-    else if (!fEmail.length())      why = "no device email set";
-    else if (!fRefresh.length() && !fPass.length()) why = "no password and no refresh token";
+    else if (!fbAnySlotUsable())    why = fEmail.length() ? "no password and no refresh token (in any slot)"
+                                                          : "no device email set (in any slot)";
     else if (fUrl.length() < 8)     why = "no RTDB URL set -- sign-in will work, but nothing will publish";
     if (why.length())      o += "<p style='color:#c33'>Blocked: " + htmlEscape(why) + "</p>";
     if (fAuthErr.length()) {
@@ -11188,6 +12873,38 @@ static String portalAdminHtml(const String &msg) {            // the unlocked ad
        "<input type=hidden name=forget value=pass>"
        "<p>Once \"refresh token: stored\" appears, the password is no longer needed.</p>"
        "<p><button type=submit style='width:100%;padding:10px'>Forget password (keep signed in)</button></p></form>";
+  // THREE DEVICE ACCOUNTS (3 Dec 2026, fb_slots.h). The form above is slot 1. Slots 2 and 3 are spare device accounts
+  // in the same project, tried in order when the slot in use is refused by Google; each account's uid must be on the
+  // database's deviceUids list. Same rules as slot 1: the password is write-only, and can be forgotten once the slot has
+  // a refresh token. The API key and the certificate setting are the project's, so they live only in the form above.
+  {
+    String sMail[FB_SLOTS]; bool sPass[FB_SLOTS], sRef[FB_SLOTS];
+    xSemaphoreTake(netMux, portMAX_DELAY);
+    for (uint8_t s = 0; s < FB_SLOTS; s++) {
+      sMail[s] = fbSlotMail[s]; sPass[s] = fbSlotPass[s].length() > 0; sRef[s] = fbSlotRef[s].length() > 0;
+    }
+    xSemaphoreGive(netMux);
+    o += "<h3>Spare device accounts</h3><p><small>Tried in order (1, 2, 3) when the account in use is refused. "
+         "In use now: <b>slot " + String(fbActiveSlot + 1) + "</b>. Add each account's UID to "
+         "<code>deviceUids</code> in the database.</small></p>";
+    for (uint8_t s = 1; s < FB_SLOTS; s++) {
+      const String n = String(s + 1);
+      o += "<form method=POST action=/fbauth><input type=hidden name=slot value=" + n + ">"
+           "<p><b>Slot " + n + "</b> &middot; refresh token " + String(sRef[s] ? "stored" : "none") +
+           " &middot; password " + String(sPass[s] ? "set" : "none") + "</p>"
+           "<p>Device email<br><input name=email style='width:100%' value='" + htmlEscape(sMail[s]) + "'></p>"
+           "<p>Device password<br><input name=pass type=password style='width:100%' placeholder='" +
+             String(sPass[s] ? "(set - leave blank to keep)" : "used once, then discardable") + "'></p>"
+           "<p><label><input type=checkbox name=signin value=yes> Sign in on this slot now (uses the password)</label></p>"
+           "<p><button type=submit style='width:100%;padding:10px'>Save slot " + n + "</button></p></form>"
+           "<form method=POST action=/fbauth><input type=hidden name=slot value=" + n + ">"
+           "<input type=hidden name=forget value=pass>"
+           "<p><button type=submit style='width:100%;padding:10px'>Slot " + n + ": forget password (keep signed in)</button></p></form>"
+           "<form method=POST action=/fbauth onsubmit=\"return confirm('Empty slot " + n + "?')\">"
+           "<input type=hidden name=slot value=" + n + "><input type=hidden name=clear value=yes>"
+           "<p><button type=submit style='width:100%;padding:10px'>Empty slot " + n + "</button></p></form>";
+    }
+  }
   o += "<h3 style='color:#c33'>Reboot</h3><form method=POST action=/reboot "
        "onsubmit=\"return confirm('Reboot the controller now?')\">"
        "<p><label><input type=checkbox name=confirm value=yes> Yes, reboot ESP1 (config kept).</label></p>"
@@ -11339,6 +13056,49 @@ static void portalHandleFbase() {                             // POST /fbase -- 
 }
 static void portalHandleFbauth() {                            // POST /fbauth -- Firebase device account
   if (!portalRequireAdmin()) return;
+  // THREE DEVICE ACCOUNTS (3 Dec 2026): slot 2 or 3's own forms carry slot=2|3 and change only that slot -- never the
+  // API key or the certificate setting, which belong to the project (an unticked checkbox absent from THOSE forms must
+  // not read as "turn certificate checking off"). No slot argument is slot 1: the original form, handled as before.
+  {
+    const long sl = portalServer.arg("slot").toInt();
+    if (sl >= 2 && sl <= FB_SLOTS) {
+      const uint8_t s = (uint8_t)(sl - 1);
+      const String n = String(sl);
+      if (portalServer.arg("clear") == "yes") {
+        xSemaphoreTake(netMux, portMAX_DELAY);
+        fbSlotMail[s] = ""; fbSlotPass[s] = ""; fbSlotRef[s] = "";
+        if (fbActiveSlot == s) { fbIdToken = ""; fbUid = ""; }   // its token goes with it; the next slot signs in
+        xSemaphoreGive(netMux);
+        if (fbActiveSlot == s) fbTokenExpiryMs = 0;
+        fbCredsPersistPending = true;
+        portalServer.send(200, "text/html", portalAdminHtml("Slot " + n + " emptied."));
+        return;
+      }
+      if (portalServer.arg("forget") == "pass") {
+        bool haveRef;
+        xSemaphoreTake(netMux, portMAX_DELAY);
+        haveRef = fbSlotRef[s].length() > 0;
+        if (haveRef) fbSlotPass[s] = "";                       // never strand a slot that has not signed in yet
+        xSemaphoreGive(netMux);
+        if (haveRef) fbCredsPersistPending = true;
+        portalServer.send(200, "text/html", portalAdminHtml(haveRef ? "Slot " + n + " password forgotten (refresh token kept)."
+                                                                    : "Slot " + n + " has not signed in yet: its password is still needed."));
+        return;
+      }
+      String email = portalServer.arg("email"); email.trim();
+      String pass  = portalServer.arg("pass");                 // NOT trimmed: spaces can be legitimate
+      const bool signin = portalServer.arg("signin") == "yes";
+      xSemaphoreTake(netMux, portMAX_DELAY);
+      if (pass.length()) fbSlotPass[s] = pass;
+      if (email != fbSlotMail[s]) { fbSlotMail[s] = email; fbSlotRef[s] = ""; }   // new identity -> old token is void
+      xSemaphoreGive(netMux);
+      fbCredsPersistPending = true;
+      if (signin) { fbForceSlot = (int8_t)s; fbAuthFails = 0; fbAuthNextTryMs = 0; }
+      portalServer.send(200, "text/html", portalAdminHtml(signin ? "Slot " + n + " saved. Signing in on it when the portal closes."
+                                                                 : "Slot " + n + " saved."));
+      return;
+    }
+  }
   // "Forget password": drop the password but keep the refresh token, so the device stays signed in
   // with no reusable account credential left on it. This is the intended end state after provisioning.
   if (portalServer.arg("forget") == "pass") {
@@ -11360,7 +13120,7 @@ static void portalHandleFbauth() {                            // POST /fbauth --
   if (pin != fbPinCa) { fbPinCa = pin; fbResetTls(); }        // drop the socket so it re-handshakes
   xSemaphoreGive(netMux);
   fbCredsPersistPending = true;
-  if (signin) { fbSignInPending = true; fbAuthFails = 0; fbAuthNextTryMs = 0; }  // clear backoff, retry now
+  if (signin) { fbForceSlot = 0; fbAuthFails = 0; fbAuthNextTryMs = 0; }  // slot 1, now: clear backoff, sign in on it
   portalServer.send(200, "text/html", portalAdminHtml(signin ? "Saved. Signing in on the next network tick."
                                                              : "Device account saved."));
 }
@@ -11557,6 +13317,13 @@ void netTask(void *pv) {
     // The link mode for this pass (LINK PACE). linkBusyFlag is a plain bool written by core 1 once a second.
     const LinkMode lmode = linkModeNow();
     const bool     lbusy = lmode == LINK_BUSY;
+    liveWatchExpire(fbLiveWatch, millis());                // LIVE (23 Nov 2026): a watch that ran out is forgotten
+    fbWatchSeenMs = fbLiveWatch.seenMs;
+    {  // QUIET POLLS (26 Nov 2026): a page just started watching -> Manual/Test and "Upload from the rig" are read in this
+       // pass, not at the end of their quiet interval.
+      static LiveWatchStart watchStart = { false };
+      if (liveWatchStarted(watchStart, fbWatchedNow())) { fbPollNowManual = true; fbPollNowLogReq = true; }
+    }
 
     // Firebase live snapshot for the web dashboard. Same core-0 cadence discipline as tsUpload above:
     // it may block on the network, but never touches the core-1 control loop. Additive -- ThingSpeak
@@ -11573,7 +13340,7 @@ void netTask(void *pv) {
       if (fbOn) fbEnsureToken();
     }
 
-    unsigned long fbInterval = linkPaceMs(lmode);          // LINK PACE: 60 s idle, 30 s watched, 60 s busy
+    unsigned long fbInterval = linkPaceMs(lmode);          // LINK PACE: 60 s; LIVE while a page watches: 10 s, 15 s busy
     // An error should not sit unseen for up to a minute, so core 1 can force a push out of band.
     // Rate-limited: a burst of rejections must not turn into a burst of TLS uploads on a battery.
     // It waits for a snapshot taken after the request (fbPushSeq), at most FB_PUSH_FRESH_WAIT_MS, so
@@ -11599,6 +13366,14 @@ void netTask(void *pv) {
     // most every FB_REFRESH_GAP_BUSY_MS; a request inside the gap stays pending and is answered when the gap is over.
     if (fbRefreshPending && millis() - fbLastUploadMs >= (lbusy ? FB_REFRESH_GAP_BUSY_MS : FB_REFRESH_GAP_IDLE_MS)) {
       fbRefreshPending = false; urgent = true;
+    }
+    // BUG FIX 2 (23 Nov 2026, live_watch.h): the watch just ran out -> one report now, so Firebase stops promising the live
+    // pace (a page opened later said "reports are late" for up to 20 s). Once per watch, like any other push.
+    {
+      static LiveWatchLapse lapse = { false, false };
+      if (liveWatchLapse(lapse, fbWatchedNow()) && millis() - fbLastUploadMs >= FB_PUSH_MIN_GAP_MS) {
+        liveWatchLapseSent(lapse); urgent = true;
+      }
     }
     // A report that FAILED goes again after FB_UPLOAD_RETRY_MS, up to FB_UPLOAD_RETRIES times in a row (18 Nov 2026 c),
     // instead of at the next tick; not while BUSY (18 Nov 2026 e). A call that sent nothing (no WiFi, no token, low
@@ -11635,9 +13410,12 @@ void netTask(void *pv) {
     // socket as the upload above, so a 3 s poll costs one small GET, not a handshake.
     firebaseFlushStatus();                                 // results first: report before fetching more
     firebasePollCommands();
-    firebasePollManual();                                  // the Manual/Test tab's hold + keep-alive
-    firebasePollTestHold();                                // the Manual/Test tab's hold-to-run buttons
-    firebasePollViewer();                                  // someone watching / a Refresh (2026-11-17)
+    // LINK FIX 2: manual + testHold + viewer + logRequest in ONE request (3 s watched, 6 s quiet, 1 s during a hold).
+    // Falls back to the four separate polls, each at its own quiet cadence, while the rules don't allow that query.
+    firebasePollSmall();
+    // CLOUD OTA (3 Dec 2026): one step of an update, if one was asked for -- one chunk per pass, so the report, the
+    // command polls and an E-stop all keep being read between chunks.
+    otaJobStep();
 
     // CSV log push: core 1 sets uploadReqStamp. Firebase (2026-11-17) goes one piece per pass (fbLogJobStep below);
     // Supabase, only while Firebase is off, is one streamed attempt here.
@@ -11650,7 +13428,7 @@ void netTask(void *pv) {
       bool toFb;
       xSemaphoreTake(netMux, portMAX_DELAY); toFb = firebaseEnabled && fbUrl.length() >= 8; xSemaphoreGive(netMux);
       uploadWasFb = toFb;
-      if (toFb) fbLogJobBegin(stamp, path, uploadReqPartial);
+      if (toFb) fbLogJobBegin(stamp, path, uploadReqPartial, uploadReqAppend, uploadReqAuto);   // PLAN B: log_sync.h
       else {
         bool ok = supaUploadFile(path, obj);
         uploadResStamp = stamp; uploadResult = ok ? 1 : 2;
@@ -11661,7 +13439,8 @@ void netTask(void *pv) {
       static unsigned long lastLogStepMs = 0;
       if (fbLogJob.active && millis() - lastLogStepMs >= FB_LOG_STEP_MIN_MS) { lastLogStepMs = millis(); fbLogJobStep(); }
     }
-    firebasePollLogRequest();                              // the website's "Upload from the rig" (every 10 s)
+    // The website's "Upload from the rig" is read by firebasePollSmall() above since LINK FIX 2 (27 Nov 2026) -- and by
+    // firebasePollLogRequest(), from inside that function's fallback, while the one-request rule is not deployed.
     vTaskDelay(pdMS_TO_TICKS(500));                        // one pass every 500 ms in every mode (100 ms while watched, 18 Nov b-d)
   }
 }
@@ -13928,8 +15707,12 @@ void pulseTick() {
       // command/status entry for this node the way there is for TEST_PULSE, so there is nothing to
       // reject "into"; the website's own UI only offers this button once its normal freshness/
       // approval checks already pass.
+      // BUG FIX 2 (23 Nov 2026): only while ESP1 holds Manual/Test for the website (webManualHeld()). The website offers
+      // these buttons inside Manual/Test, but nothing here checked that the hold was granted: a press before the grant
+      // landed, after ESP1 restarted under an open page, or right after the person at the rig took control back
+      // (webManualRevoke) ran a relay with no "web has control" banner on the LCD.
       int row = pulseRowForTarget(testHoldReqBit);
-      if (row >= 0 && !(row >= 17 && row <= 19 && !COLUMN_ENABLED[row - 17]) &&
+      if (row >= 0 && !(row >= 17 && row <= 19 && !COLUMN_ENABLED[row - 17]) && webManualHeld() &&
           !actuationsDisabled && sysState == IDLE_STATE && uiMode == UI_DATA && !wo.active &&
           !pendingRun.active && !pendingExercise.active && !esp2Held && fcPhase == FP_NONE && !fbRemoteExerciseId[0] &&
           !(testRowUsesInverter(row) && secBattBlocksAc())) {
@@ -13939,6 +15722,7 @@ void pulseTick() {
         esp2WarmupMs = millis();
         puArmMs = millis();
         puPhase = PU_ARM; testServoDoneRow = -1; puServoFailWhy[0] = '\0';
+        wlPulseStarting(row);                // same for a hold-to-run press
         setState(TEST_MODE);
         logEvent("FIREBASE", "CMD", String("TESTHOLD|START|") + testHoldReqBit);
       }
@@ -14651,6 +16435,7 @@ static bool webUrgent(const char *type) {
 }
 
 void logEvent(const char *source, const char *type, const String &detail) {
+  if (!strcmp(type, "RECEIPT") || !strcmp(type, "FAULT")) logSyncNoteEvent(lsState, millis());   // PLAN B: log_sync.h
   // The schema is timestamp,source,event_type,detail with '|' as the secondary delimiter and NO
   // commas inside detail (sec.25.2 / CLAUDE.md). Several callers pass through raw framed payloads or
   // SMS text that legitimately contain commas -- GARBAGE RAW=, ESP2 RESP, ESP1 CMD, GSM TX -- which

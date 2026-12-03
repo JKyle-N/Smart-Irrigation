@@ -1,0 +1,85 @@
+================================================================================
+ ESP1 WIRING CHANGES -- 2 Dec 2026
+ Two wires to add before flashing `web v.4 (2026-12-02b ...)`.
+ The firmware is SAFE to flash before the wires exist: both lines are parked
+ released in setup(), and neither is used unless a recovery actually escalates.
+================================================================================
+
+--------------------------------------------------------------------------------
+ WIRE 1 -- ESP1 GPIO32  ->  Nano RESET        (recovery rung 3 + remote flashing)
+--------------------------------------------------------------------------------
+ DO NOT CONNECT GPIO32 DIRECTLY TO THE NANO.
+ The Nano's RESET sits at 5 V through its on-board 10k pull-up. ESP32 pins are
+ not 5 V tolerant; a direct wire puts 5 V on GPIO32 whenever the line is idle.
+
+ Low-side switch (2N7000 / BSS138 MOSFET, or 2N3904 NPN):
+
+        ESP1 GPIO32 ---[ 1k ]---+--- gate  (MOSFET)   / base  (NPN)
+                                |
+                             [ 10k ]
+                                |
+                               GND
+
+        drain  (MOSFET) / collector (NPN) ---- Nano RESET pin
+        source (MOSFET) / emitter   (NPN) ---- GND  (same ground as the UART)
+
+   GPIO32 HIGH -> transistor conducts -> RESET pulled to 0 V -> the Nano resets.
+   GPIO32 LOW  -> transistor off      -> RESET floats up on its own pull-up.
+
+ THE 10k GATE PULLDOWN IS NOT OPTIONAL. Between power-on and the pinMode() in
+ setup(), GPIO32 is high-impedance. Without the pulldown a floating gate can
+ hold the Nano in reset for the whole of ESP1's boot.
+
+ >>> CHECK THE BOARD FIRST. Spec sec.19.4.8 says the OLD path was
+     PCF8575 P17 -> transistor -> Nano RESET, and only P17's ASSIGNMENT was
+     repurposed (to the master actuator cutoff). If that driver transistor and
+     its wire to RESET are still fitted, re-routing its input to GPIO32 is the
+     entire job and no new parts are needed.
+
+--------------------------------------------------------------------------------
+ WIRE 2 -- ESP1 GPIO14  ->  ESP2 EN           (freeze recovery without a cut)
+--------------------------------------------------------------------------------
+ A plain wire. No transistor, no divider, no resistor.
+ Both boards are 3.3 V, and ESP2's board already has the 10k pull-up and 100 nF
+ on EN. ESP1 drives this pin OPEN-DRAIN, so "released" is high-impedance and
+ ESP1 never fights that pull-up.
+
+        ESP1 GPIO14 ------------------------- ESP2 EN
+        (common ground already exists via the UART1 link)
+
+   GPIO14 LOW (5 ms) -> ESP2 resets, reboots, re-emits READY,ESP2.
+
+--------------------------------------------------------------------------------
+ WHAT DID NOT CHANGE -- and must not
+--------------------------------------------------------------------------------
+ GPIO4 (the ESP2 power relay) IS STILL DRIVEN and is still the emergency stop.
+ ESP2 now keeps its power in normal operation, but `force` -- the MODE+BACK
+ E-stop and the frozen-ESP2 backstop -- still cuts GPIO4. That relay feeds ESP2
+ AND the PCF8575, so cutting it drops P17, the master actuator cutoff, making
+ the actuator bank hardware-dead whatever ESP2's firmware is doing.
+
+ An EN reset does NOT do that: the PCF8575 keeps its own supply and holds its
+ outputs until ESP2 reboots and re-initialises it (~2-8 s). Good enough for a
+ freeze, NOT a substitute for an emergency stop. So do not remove GPIO4.
+
+ OPTIONAL IMPROVEMENT (your call, no firmware change needed):
+   Move ESP2 onto permanent power and leave the GPIO4 relay feeding ONLY the
+   PCF8575 / actuator bank. Then ESP2 is always on AND the E-stop keeps full
+   hardware authority -- and, unlike today, an E-stop no longer kills ESP2, so
+   it stays alive to report the stop and ESP1 keeps its UART link to it.
+   The firmware is identical either way.
+
+--------------------------------------------------------------------------------
+ PIN MAP AFTER THIS CHANGE (ESP1)
+--------------------------------------------------------------------------------
+   0  BTN_UP          12  BTN_DOWN        21  I2C_SDA      33  ESP2_RX
+   1  (UART0 TX)      13  BTN_ENTER       22  I2C_SCL      34  PIN_BATT_I
+   2  BTN_MODE        14  ESP2 EN   <<<   23  SD_MOSI      35  PIN_BATT_V
+   3  (UART0 RX)      15  BTN_BACK        25  ESP2_TX
+   4  ESP2 power      16  NANO_RX         26  SIM_RX
+   5  SD_CS           17  NANO_TX         27  SIM_TX
+  18  SD_SCK          19  SD_MISO         32  Nano RESET <<<
+
+   Free after this change: none that are both output-capable and unstrapped.
+   6-11 are the flash. 36-39 are input-only. If another output is ever needed,
+   the honest answer is an I2C expander, not a strapping pin.

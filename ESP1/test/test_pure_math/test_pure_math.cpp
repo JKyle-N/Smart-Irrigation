@@ -715,6 +715,43 @@ static void test_window_open_or_soon() {
   TEST_ASSERT_TRUE(windowOpenOrSoon(360, 360, 480, 0));
 }
 
+void test_the_rain_hold_only_speaks_when_humidity_means_something(void) {
+  /* The owner's own reasoning, 3 Dec 2026: the 06:00-08:00 window sits at the daily humidity maximum, where 90-100%
+   * is an ordinary dry morning; the afternoon baseline is <= 70%, so 90%+ there means rain. The gate therefore has
+   * to be deaf at dawn and alert in the afternoon -- a gate that fired at 06:30 would refuse nearly every run. */
+  const uint16_t FROM = 10 * 60, TO = 18 * 60;
+  const float HOLD = 90.0f;
+
+  // Dawn: the default service window. Saturated air, and NOT a reason to skip.
+  TEST_ASSERT_FALSE(rainHold(true,  98.0f,  6 * 60,      FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true, 100.0f,  7 * 60 + 30, FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true,  95.0f,  8 * 60,      FROM, TO, HOLD));
+
+  // Afternoon: the same reading now means rain.
+  TEST_ASSERT_TRUE(rainHold(true,  90.0f, 13 * 60, FROM, TO, HOLD));
+  TEST_ASSERT_TRUE(rainHold(true,  97.5f, 15 * 60, FROM, TO, HOLD));
+  // ...but an ordinary afternoon is not held back.
+  TEST_ASSERT_FALSE(rainHold(true, 70.0f, 13 * 60, FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true, 89.9f, 13 * 60, FROM, TO, HOLD));
+
+  // The band's edges: inclusive at the start, exclusive at the end.
+  TEST_ASSERT_TRUE(rainHold(true,  95.0f, FROM,     FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true, 95.0f, FROM - 1, FROM, TO, HOLD));
+  TEST_ASSERT_TRUE(rainHold(true,  95.0f, TO - 1,   FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true, 95.0f, TO,       FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(true, 95.0f, 23 * 60,  FROM, TO, HOLD));   // night: humidity climbs again, deaf again
+
+  /* FAILS OPEN. A dead or absent DHT must never be able to stop irrigation: a sensor that has gone quiet would
+   * otherwise withhold water indefinitely, which kills the plants far faster than one wasted run. */
+  TEST_ASSERT_FALSE(rainHold(false, 100.0f, 13 * 60, FROM, TO, HOLD));
+  TEST_ASSERT_FALSE(rainHold(false,   0.0f, 13 * 60, FROM, TO, HOLD));
+  // A reading above 100% is a broken sensor reporting weather it cannot have measured.
+  TEST_ASSERT_FALSE(rainHold(true,  120.0f, 13 * 60, FROM, TO, HOLD));
+  // And a nonsense band gates nothing rather than gating the whole day.
+  TEST_ASSERT_FALSE(rainHold(true,   99.0f, 13 * 60, TO, FROM, HOLD));
+  TEST_ASSERT_FALSE(rainHoldHours(13 * 60, TO, FROM));
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_imap_matches_arduino_map);
@@ -797,5 +834,6 @@ int main(int, char **) {
   RUN_TEST(test_servo_side_for_each_pump);
   RUN_TEST(test_level_pct_with_the_measured_tank_geometry);
   RUN_TEST(test_window_open_or_soon);
+  RUN_TEST(test_the_rain_hold_only_speaks_when_humidity_means_something);
   return UNITY_END();
 }

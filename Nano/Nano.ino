@@ -59,10 +59,18 @@
  *        <START>,CAL_START,<id>,<END>  begin raw stream for one sensor id (Calibration Mode, idle-only)
  *        <START>,CAL_STOP,<id>,<END>   end it
  *
- *  RECOVERY LADDER (spec sec.17.4.1 / CLAUDE.md), 2 layers:
+ *  RECOVERY LADDER (spec sec.17.4.1 / CLAUDE.md), 3 layers again since 2 Dec 2026:
  *      1. Internal ATmega328 WDT, petted in loop()  <-- primary self-recovery
  *      2. ESP32 #1 RESET_REQ over UART              <-- handled here (self-reset)
- *      (No hardware reset: PCF8575 P17 became the master actuator cutoff, so RESET is not driven.)
+ *      3. ESP32 #1 pulses this board's RESET pin    <-- NOT handled here: it is a wire, and the ATmega
+ *         cannot refuse it. ESP1 GPIO32 -> low-side transistor -> RESET, capped at 3/day, never during a
+ *         fill or a servo move. See ESP1/include/nano_reset.h and ESP1/WIRING_CHANGES_2026-12-02.txt.
+ *      (The OLD rung 3 is still gone: PCF8575 P17 became the master actuator cutoff, so P17 no longer
+ *       drives RESET. The new rung is ESP1's own GPIO, not P17.)
+ *
+ *      Rung 3 is also what makes a remote reflash of this board possible at all: the serial bootloader is
+ *      entered ONLY by a RESET pulse. A self-reset cannot do it -- Optiboot checks MCUSR, sees the watchdog
+ *      flag and jumps straight to the application, deliberately skipping itself.
  *
  *  NON-BLOCKING: no delay() in loop() except a single one-time settle in setup() and
  *      one bounded ~5 ms RS485 DE settle inside the NPK read (well under WDTO_4S).

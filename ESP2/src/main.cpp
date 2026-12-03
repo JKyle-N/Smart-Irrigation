@@ -615,7 +615,19 @@ const unsigned long PUMP_EX_RUN_MIN_MS = 1000, PUMP_EX_RUN_MAX_MS = 10000;  // c
 
 /* ---- Misc ---------------------------------------------------------------- */
 const unsigned long HEARTBEAT_MS    = 5000;
-const unsigned long IDLE_RESET_MS   = 1800000;  // 30 min continuously idle -> self-reboot (self-heal)
+// IDLE SELF-HEAL WINDOW. Was 30 min, raised to 24 h on 2 Dec 2026 -- a REQUIRED change, not a tuning choice.
+// ESP1 used to cut ESP2's power whenever the rig was idle (spec sec.18.8), so ESP2 could never accumulate
+// 30 minutes of continuous idle and this reboot was a rare safety net. From 2 Dec 2026 ESP1 keeps ESP2
+// powered permanently (ESP2_ALWAYS_ON), which makes "idle for 30 minutes" the NORMAL state of the rig: at
+// 30 min this would have rebooted ESP2 roughly 48 times a day, forever, each time logging INFO,IDLE_RESET
+// plus a READY, re-sending the boot reports and blipping P0/P17.
+// The self-heal is still worth having -- ESP2 recovering itself without ESP1's help -- so it is kept, at a
+// cadence that is hygiene rather than churn. The acute case it was written for ("ESP1 wrongly believes ESP2
+// is silent") is now handled directly and far faster by ESP1 pulsing ESP2's EN pin, rung 2 of its recovery
+// ladder. Note ESP2 cannot tell a wedged link from a quiet rig: it has no record of when ESP1 last spoke,
+// and ESP1 discards its STATUS heartbeat without replying, so a smarter gate would need new machinery on
+// both sides. Length, not cleverness, is the right fix here.
+const unsigned long IDLE_RESET_MS   = 86400000UL;  // 24 h continuously idle -> self-reboot (self-heal)
 #define WDT_TIMEOUT_S 8
 
 /* ---- Calibration Mode support (companion spec §A) ------------------------ *
@@ -3862,6 +3874,9 @@ void bootReports() {
  *  recovers on its own, even if ESP1 wrongly believes it is silent. Never fires
  *  during any real activity (a held fault MUST survive until the operator resolves
  *  it). mixTankL is NVS-persisted, so the tank volume survives the reboot.
+ *
+ *  2 Dec 2026: the window is 24 h, not 30 min. ESP1 no longer powers ESP2 down during idle, so idle is the
+ *  rig's normal state and a 30 min window would reboot ESP2 ~48 times a day. See IDLE_RESET_MS.
  * ========================================================================== */
 void idleResetTick() {
   // A backup hold counts as activity: this reboot would drop P0 and put the boards on the flat main battery.

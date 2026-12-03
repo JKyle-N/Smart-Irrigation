@@ -1,0 +1,170 @@
+AFTER FLASHING ESP1  (firmware: web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup))
+====================================================================================================
+
+Do these on the website (https://citu-smart-irrigation.web.app) or the Android app, signed in as an operator.
+Times are what the same firmware did against Firebase on a PC on 26 Nov 2026.
+
+ 1. LCD: the normal screen comes back within about 20 s.
+ 2. Within 1-2 minutes the website says ESP1 is connected.
+ 3. Diagnostics > Firmware reads:
+       web v.4 (2026-12-02d Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on + Nano reset + water learn shadow + calib backup)
+    (Still the old name after 3 minutes? The flash did not take: run FLASH_ESP1.cmd again.)
+ 4. With the page open, the report line says "every 10 s, live while the website is open", and the report age
+    stays under about 20 s. (On the PC: live 3-7 s after the page opened, then a report every 10.2 s.)
+ 5. Diagnostics > Connection memory: "Reserved at start (2 x 17 KB), used by N connections". It must NOT say
+    "Not reserved at this start". "Reports that waited" stays low.
+ 5b. Diagnostics > Small reads. Until firebase-rules.json is published again it reads "Four requests (the rule for one
+    isn't published yet)" -- that is expected and nothing is broken, ESP1 just reads the four nodes separately as the
+    old firmware did. Once the rules are published it turns into "One request (3 s while this page is open, 6 s
+    otherwise)" within 30 minutes. "Refused by the database rules" appearing with a count is the same message.
+ 5c. Diagnostics > This website: the release of the page you are looking at, next to the firmware name. New on
+    2 Dec 2026 -- before it, nothing in the deployed site said which version was live.
+ 5d. NEW 2 Dec 2026 -- the three facts that prove THIS build is running. Diagnostics > "The rig's other
+     boards" shows all three, BUT only if the website is on release 2026-12-02.2 or later (step 5c shows the
+     release). On an older site the rows are absent and you must read them from the raw report instead:
+       esp2AlwaysOn  = true   ESP2 is no longer powered down during idle.
+       nanoHwResets  = 0      GPIO32 pulses today. 0 is the healthy value.
+       esp2EnResets  = 0      GPIO14 pulses since boot. 0 is the healthy value.
+     If esp2AlwaysOn is missing or false, the old firmware is still running.
+     A NON-ZERO count is not a failure of the flash -- it means that rung was actually needed. Check the SD
+     log for NANO|HW_RESET or ESP2|HW|EN_RESET and find out why the board needed resetting.
+
+ 5e. ESP2 stays powered. Previously ESP2 was dark whenever the rig was idle. Now, with the rig idle, ESP2
+     should be powered and talking: it sends STATUS,ESP2,OK every 5 s, so ESP1 never shows an ESP2 silence
+     fault during idle. If you see ESP2_SILENCE or ESP2_COMM_LOST while idle, stop and check the GPIO4 relay
+     is being held ON -- do NOT assume the firmware is wrong, check the wiring first.
+
+ 5f. ESP2 should NOT reboot every half hour. Watch for about an hour: the SD log must NOT fill with
+     INFO,IDLE_RESET + READY,ESP2 pairs. ESP2's idle self-heal was 30 minutes, which was harmless only
+     because ESP1 used to cut its power during idle; it is now 24 hours. If you see half-hourly reboots,
+     ESP2 is running its OLD firmware -- reflash ESP2 as well (ESP2/ builds unchanged in size, 29.3%).
+
+ 5g. NEW 2 Dec 2026 -- water learning, in SHADOW MODE. The firmware now watches every finished run and keeps its
+     own estimate of how many litres raise a column by one moisture point. It does NOT decide any watering yet:
+     WATER_BUDGET_L still does, so nothing about how much water the plants get has changed with this flash.
+     In the raw report, each column under sensors.zones carries:
+       learnWhy               ABSENT right after this flash, and that is correct: the field only appears once a
+                              run has finished its two-hour wait. It must NOT read 0 -- 0 means "the last sample
+                              was accepted". Once a run has completed, expect 1 ("not calibrated") until k0 and
+                              p_FC are set.
+       (no other learn* fields) while learnK0 is 0, there is nothing to report but the absence.
+     And in diagnostics:
+       waterLearnActs = false  shadow mode. If this is ever true, the learner is driving: that is deliberate
+                               and must never happen by accident.
+     Nothing to check beyond those two. The learner stays dormant until k0 and p_FC are measured and compiled
+     per column -- the one-morning-per-column procedure in Moisture_Water_Budget_Calibration.docx sections 4-5,
+     and section 13 for the trial week that follows.
+     Do NOT set WATER_LEARN_ACTS to 1 on the strength of this flash. It needs a week of the reported
+     learnWouldLiters agreeing with budgetLiters first, and two more code changes besides (section 8, level 3).
+
+ 5h. NEW 2 Dec 2026 -- the calibration backup. Nothing to see yet on a rig with no calibration, but know that it
+     is there: once k0 and p_FC are set, every change is appended to /CALIB.CSV on the microSD card, and the
+     firmware restores it at boot if the flash has been wiped. Lines look like:
+       CAL,1,A,0.250,75,7.500,25.000,5,20261202,*B3
+     After you HAVE calibrated, check the file exists (Logs > the card, or pull the card). If a restore ever
+     happens, that column reports learnRestored = true and the SD log carries ESP1,CALIB,RESTORED|COL_x -- a
+     calibration appearing from nowhere should always be something you can see.
+     This is why `esptool erase_flash` is still forbidden on ESP1 (it also wipes the Firebase credentials), but
+     it is no longer the end of the calibration work if someone runs it by mistake.
+     Keep a written copy too: the card survives an erase, not a lost card. Section 14 of
+     Moisture_Water_Budget_Calibration.docx is the sheet for it, and the dashboard shows the numbers any time.
+     If the card was NOT in the slot when the board powered up, the rig looks again by itself: every 5 minutes
+     while any column still has no k0, up to twelve times (about an hour), and only while idle. Put the card in
+     and watch for ESP1,CALIB,CARD_FOUND_LATE then RESTORED. After that hour it stops looking -- reboot is then
+     the way back. A rig whose columns are all calibrated never looks at all, so this costs a working rig nothing.
+ 5i. NEW 3 Dec 2026 -- three device accounts. The account the rig already has is slot 1 and keeps working with no
+     action at all (same NVS keys). Diagnostics' report carries firebase.accountSlot = 1, firebase.accountSlots = 1
+     and firebase.deviceUid (the uid to put in the database's deviceUids list). FBASE,STATUS now also says
+     "Slot 1 of 1". To add a spare account: create an Email/Password user in the Firebase console, put its uid in
+     deviceUids (true), then text FBASE,SLOT2,<email>,<password> -- the rig signs in on slot 2 AT ONCE, so a typo
+     shows up now (FBASE,STATUS: "Slot 2 of 1,2"; SD log ESP1,FBASE,SLOT|2|SIGNED_IN_AS_ASKED|was 1). Once it has
+     a refresh token, FBASE,SLOT2,FORGET drops its password. FBASE,SLOT2,CLEAR empties it. The SoftAP admin page
+     has the same for slots 2 and 3. After a reboot the rig starts from slot 1 again and only moves on when Google
+     refuses a slot (logged ESP1,FBASE,SLOT|n|TOOK_OVER|was m). FBASE,SIGNOUT now erases all three.
+ 5j. NEW 3 Dec 2026 -- cloud update, ready but idle. The report carries system.fwVersion "web v.4 (2026-12-02d)"
+     (or whatever FW_VERSION you bumped it to) and diagnostics.ota: state "idle", runningSlot "app0", slotBytes
+     1966080, rollback false. The SD log has SYS,BOOT,FW|<version>|slot=app0 at every start. Nothing downloads
+     until an FW_UPDATE command asks for it. The FIRST real update should be tried on purpose, with someone able to
+     reach the rig with a USB cable that day -- there is no rollback (see "CLOUD UPDATE" at the end of this file).
+
+ 6. Press Refresh: "ESP1 answered in about 1-3 s: it's connected." (PC: 1.3-1.8 s)
+ 7. Manual/Test tab: "Manual mode active" within a few seconds (PC: 6 s), Proceed shows the buttons. Go back to the
+    Dashboard: ESP1 leaves Manual/Test by itself within a few seconds (PC: 2-5 s).
+ 8. About 5 minutes after the start: Logs > Download today's log works without asking the system for it
+    (ESP1 adds the new lines by itself every hour and after each watering). "Upload from the rig" still works
+    any time and brings the newest lines within about a minute.
+ 9. Next pump test or watering: "Starting the ... pump..." and then "The motor is now running." (AC on).
+10. Optional, SD card: each start writes a line with SYS,TLS,POOL|slots=2|bytes=16973.
+11. Zone profiles: every zone on Default shows "6:00 AM - 8:00 AM" (Zone B showed 8:00 AM - 10:00 AM before this
+    firmware). A zone you gave its own time keeps that time.
+
+Over the next day
+ - Reports keep coming: every minute while nobody has the website open, every 10 s while someone does. No more
+   30-minute-to-hours silences (the reason for Plan B).
+ - With nobody on the website ESP1 now makes about 30 small requests a minute, down from 38 before this firmware
+   and 56 before the quiet polls: the four small nodes (Refresh, Upload from the rig, Manual/Test, the hold buttons)
+   now arrive in ONE request instead of four (link fix 2). Measured on a PC against the real rules, 2 Dec 2026.
+   Commands, the emergency stop included, are still read every 3 s.
+ - If ESP1 cannot reach Firebase for 15 minutes while the rig is idle, it restarts itself (at most 3 times in a row,
+   then once every 6 hours). Watering is never interrupted for this.
+
+If something looks wrong
+ - Not connected after 5 minutes: check the Wi-Fi at the rig; the LCD's network screen shows it. Wi-Fi and the
+   Firebase sign-in were NOT erased by flashing.
+ - To put back what ran before (web v.4 (2026-11-18h)): that firmware was archived on 2 Dec 2026 when this folder
+   became ESP1. Open ..\..\Firmware_ESP1_18h_rollback_2026-12-02\ESP1 in VS Code with PlatformIO and press Upload,
+   or run there:  %USERPROFILE%\.platformio\penv\Scripts\pio.exe run -e esp32dev -t upload
+   (That folder also has prebuilt_bin\ with the exact firmware.bin/bootloader.bin/partitions.bin the rig ran, if you
+   would rather flash the binary than rebuild it.)  Nothing is erased that way either.
+   (The Plan B source before the 30 Nov changes is in ..\..\Firmware_Backup_before_final_check_2026-11-26.)
+
+====================================================================================================
+FLASHING THIS BUILD -- READ BEFORE YOU START  (new on 2 Dec 2026)
+====================================================================================================
+ * THE PARTITION TABLE CHANGED (huge_app.csv -> min_spiffs.csv), so ESP1 gains a second app slot and
+   becomes capable of over-the-air updates later. Two consequences:
+     - This flash MUST go over USB. It cannot be applied over the air, because the board being
+       replaced has nowhere to receive an image -- that is the whole reason for the change.
+     - NEVER run `esptool erase_flash` on this board. NVS holds the Firebase device credentials and
+       API key you provisioned over SMS, the servo side, and the calibration. `pio run -t upload`
+       and FLASH_ESP1.cmd only write the app, bootloader and partition table, so NVS survives;
+       nvs sits at the same 0x9000/0x5000 in both tables. An erase means re-provisioning by SMS and
+       re-calibrating from scratch.
+ * FLASH ESP2 TOO. ESP2's idle self-heal window had to change (30 min -> 24 h) because ESP1 no longer
+   powers it down. Flashing only ESP1 leaves ESP2 rebooting itself every half hour. See step 5f.
+ * THE TWO NEW WIRES ARE OPTIONAL FOR THIS FLASH. GPIO32 (Nano RESET) and GPIO14 (ESP2 EN) are parked
+   released in setup() and are only used if a recovery escalates, so the firmware is safe to flash
+   before either wire exists. Until they are fitted, those two rungs simply do nothing and the ladders
+   fall through to what they did before. Wiring: ESP1/WIRING_CHANGES_2026-12-02.txt.
+ * ROLLBACK: Rollback_2026-12-02_pre_OTA/ (source + prebuilt_bin for ESP1 and ESP2, md5 manifest, and
+   README_RESTORE.md with the esptool offsets). The rig's own previous firmware, web v.4 (2026-11-18h),
+   is in Firmware_ESP1_18h_rollback_2026-12-02/prebuilt_bin/.
+
+====================================================================================================
+CLOUD UPDATE -- HOW TO SEND A NEW ESP1 FIRMWARE OVER THE AIR  (new on 3 Dec 2026)
+====================================================================================================
+ Needs: this build already on the board over USB (it is the one with the second app slot), and the 3 Dec
+ firebase-rules.json deployed (the device must be allowed to read /firmware). Owner login in the Firebase CLI.
+ 1. In ESP1/src/main.cpp bump FW_VERSION (at most 31 characters, e.g. "web v.4 (2026-12-10a)"). The rig refuses
+    the version it is already running, so an un-bumped image can never install.
+ 2. Build: pio run -e esp32dev  (Website_Dev\real-firmware and the unit tests first, as for any flash).
+ 3. cd Website_Dev && npm run ota:publish   -- reads the version OUT OF firmware.bin, checks every bound the
+    rig and the rules check, decodes the chunks back and compares them with the image, and writes two files to
+    the temp folder (NOT OneDrive: the image holds the AP password, admin PIN and owner number). It prints the
+    two commands to run:
+      firebase database:set /firmware <file> --project smart-irrigation-web2      (publish)
+      firebase database:push /irrigation/commands <file> --project ...             (ask the rig)
+ 4. Watch the command row: received -> accepted "reading the published firmware" -> "downloading n/N" ->
+    completed "installed; reboots once the rig is idle". Or rejected/failed with the reason, e.g.
+    "RUN_ACTIVE: a run or test is in progress", "SERVICE_WINDOW: watering window open or near",
+    "POWER_NOT_SAFE: battery low or on backup", "NOT_PUBLISHED: /firmware holds another version".
+    The SD log has the same as ESP1,OTA,START / BEGIN / FAIL / INSTALLED lines.
+ 5. After the reboot: system.fwVersion is the new version and diagnostics.ota.runningSlot has flipped
+    (app0 <-> app1). Delete the two files from the temp folder.
+ What it will not do: start during a run, a test, a held fault, a pending tank check, within 10 minutes of a
+ watering window, on low battery or on the backup battery, with too little memory, or while someone is at the
+ LCD menu. A run that starts mid-download ends the download (nothing is committed until the last step). The
+ reboot waits until nothing is running.
+ What it CANNOT do: roll back. The Arduino bootloader has rollback disabled. Every byte and the MD5 are checked
+ before the new image is made the boot image, but an image that is intact and then misbehaves stays. Recovery
+ is a USB cable at the rig and a normal Upload. Try the first update on a day someone can drive out.
