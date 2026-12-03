@@ -390,16 +390,24 @@ button.danger { min-width: 200px; border-color: var(--danger); background: var(-
 .form-card button { margin-top: 4px; }
 .field-note { margin: 0; font-size: .82rem; line-height: 1.4; }
 
-/* Emergency stop that stays on screen on every tab. A solid full-width band rather than a floating
-   button: content scrolls underneath it, so the stop can never sit on top of another control and take
-   a click meant for that control. */
-.estop-bar { position: sticky; z-index: 5; top: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin: -10px 0 14px; padding: 10px 0; background: var(--bg); }
+/* Emergency stop and the system lock, the first thing on every tab: a full-width band, never a floating button, so the
+   stop can never sit on top of another control and take a click meant for it. 26 Nov 2026 (the owner: "dont hover the
+   system lock and emergency stop. They must be pin at top"): pinned in its place at the top of the page; until then it
+   stuck to the top of the window and the page scrolled under it (on a phone, with its reasons, a good part of the screen).
+   Controls has its own Emergency stop too. */
+.estop-bar { position: static; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin: -10px 0 14px; padding: 10px 0; background: var(--bg); }
 .estop-bar[hidden] { display: none; }
 button.estop-top { min-width: 0; width: auto; }
-/* While ESP1 isn't reporting the stop button is off (6 Nov 2026), and this says how else to stop the rig. */
-.estop-top-wrap { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 12px; }
-.estop-bar-note { max-width: 44ch; color: var(--danger); font-size: .86rem; line-height: 1.35; text-align: right; }
-.estop-bar-note[hidden] { display: none; }
+/* While ESP1 isn't reporting the stop button is off (6 Nov 2026), and this says how else to stop the rig. Since 26 Nov
+   2026 each control's reason sits under it as text that stays (.bar-note), never only in a hover tooltip. */
+.bar-group { display: grid; align-content: start; gap: 5px; min-width: 0; }
+.estop-top-wrap { justify-items: end; }
+.bar-note { display: flex; align-items: flex-start; gap: 6px; max-width: 46ch; margin: 0; color: var(--muted); font-size: .84rem; font-weight: 600; line-height: 1.35; }
+.bar-note::before { content: ""; flex: none; width: 8px; height: 8px; margin-top: .4em; border-radius: 50%; background: currentColor; }
+.bar-note[data-tone="warn"] { color: color-mix(in srgb, var(--warning) 80%, var(--text)); }
+.bar-note[hidden] { display: none; }
+.estop-bar-note { color: var(--danger); text-align: right; }
+.sys-lock-note { margin-top: 10px; }
 
 /* The rig lock (2026-11-05): ESP1's own Lock Screen flag, so this switch and the LCD always agree. Locked is
    the "on" position, drawn in the warning colour rather than the column switches' green: a lock is a
@@ -573,7 +581,7 @@ dialog a { color: var(--accent); }
 @media (max-width: 600px) {
   .topbar, .section-heading, .panel-heading, .zone-header, .emergency-panel { flex-direction: column; }
   .estop-bar { justify-content: flex-start; }
-  .estop-top-wrap { width: 100%; justify-content: flex-start; }
+  .estop-top-wrap { width: 100%; justify-items: start; }
   .estop-bar-note { text-align: left; }
   .lock-banner button, .action-list button { width: 100%; }
   .topbar-actions { justify-content: flex-start; }
@@ -651,6 +659,11 @@ h2 .info-icon, h3 .info-icon, h4 .info-icon { transform: translateY(-1px); }
    pill instead of plain inline link text. */
 .auth-switch .link-button { display: inline; width: auto; min-height: 0; padding: 0; margin: 0; border: none; background: none; font-weight: 700; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .auth-switch .link-button:hover { color: var(--text); border-color: transparent; transform: none; }
+/* "Get the app" under the sign-in form (26 Nov 2026); hidden inside the app by initGetApp() in script.js, so [hidden]
+   must beat the flex below. */
+.get-app-line { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
+.get-app-line[hidden] { display: none; }
+.get-app-line a { color: var(--accent); font-weight: 700; text-underline-offset: 2px; }
 
 /* Own-account approval status. Same visual family as .fault-banner (danger-toned, above the tabs)
    but a separate class -- this reflects /users/{myUid}, not ESP1's telemetry, and the two must not
@@ -1382,4 +1395,417 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .zw-day { padding: 5px 1px; border-radius: 9px; }
   .zw-tag { min-width: 1.4em; font-size: .68rem; }
   .seg-opt span { min-width: 0; }
+}
+
+/* ==== 19 Nov 2026 ====================================================================================================== */
+
+/* ---- Simple mode: the pumps-and-valves picture (#sActCard, data-state = on | off | sending | unknown) -------------------
+   The owner: "even more simpler ... more design and icons and more animations". While it is on, water runs from the pump
+   through the open valve to the sprinkler and the plant sways; off, the valve wheel turns shut, a pause mark shows and the
+   plant greys. Every state also has words (the chip and the line above), so colour is never the only signal. */
+.s-act { display: flex; align-items: center; gap: 16px; margin: 4px 0 6px; padding: 12px 16px; border: 1px solid var(--s-border); border-radius: 18px; background: linear-gradient(180deg, color-mix(in srgb, var(--water-soft) 50%, var(--surface)), var(--surface-muted)); transition: background .5s ease, border-color .5s ease; }
+.s-act-art { flex: 1 1 auto; min-width: 0; width: 100%; max-height: 124px; height: auto; overflow: visible; }
+.s-act-ground { fill: var(--ground); }
+.s-act-pipe { fill: none; stroke: var(--pipe); stroke-width: 10; stroke-linecap: round; stroke-linejoin: round; }
+.s-act-flow { fill: none; stroke: var(--flow); stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 3 13; opacity: 0; transition: opacity .5s ease; }
+.s-act-pump-base { fill: var(--soil-edge); opacity: .6; }
+.s-act-pump-body { fill: var(--surface); stroke: var(--muted); stroke-width: 3; transition: stroke .4s ease, fill .4s ease; }
+.s-act-impeller { fill: var(--muted); transform-box: fill-box; transform-origin: 50% 50%; transition: fill .4s ease; }
+.s-act-valve-body { fill: var(--surface); stroke: var(--muted); stroke-width: 3; transition: stroke .4s ease; }
+.s-act-stem { stroke: var(--muted); stroke-width: 3; stroke-linecap: round; }
+.s-act-wheel { fill: none; stroke: var(--muted); stroke-width: 3.2; stroke-linecap: round; transform-box: fill-box; transform-origin: 50% 50%; transition: transform .7s cubic-bezier(.3, 1.4, .5, 1), stroke .4s ease; }
+.s-act-mark-off { opacity: 0; transform-box: fill-box; transform-origin: 50% 50%; transform: scale(.4); transition: opacity .3s ease, transform .45s cubic-bezier(.3, 1.6, .5, 1); }
+.s-act-mark-off circle { fill: var(--warning); }
+.s-act-mark-off path { fill: none; stroke: #fff; stroke-width: 2.6; stroke-linecap: round; }
+.s-act-nozzle { fill: var(--muted); transition: fill .4s ease; }
+.s-act-drops circle { fill: var(--flow); opacity: 0; }
+.s-act-plant { transform-box: fill-box; transform-origin: 50% 100%; transition: opacity .4s ease, filter .4s ease; }
+.s-act-plant-stem { fill: none; stroke: var(--leaf); stroke-width: 2.6; stroke-linecap: round; }
+.s-act-leaf { fill: var(--leaf); }
+.s-act-leaf2 { fill: var(--leaf-2); }
+.s-act-chip { display: inline-flex; flex: none; align-items: center; gap: 8px; margin: 0; padding: 10px 18px; border-radius: 999px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--s-border); color: var(--muted); font-size: 1.1rem; font-weight: 800; letter-spacing: .02em; }
+.s-act-chip .si { display: none; width: 1.35em; height: 1.35em; }
+
+.s-act[data-state="on"] { border-color: color-mix(in srgb, var(--s-green) 40%, var(--s-border)); background: linear-gradient(180deg, var(--s-green-soft), var(--surface-muted)); }
+.s-act[data-state="on"] .s-act-flow { opacity: 1; animation: s-flow .8s linear infinite; }
+.s-act[data-state="on"] .s-act-pump-body { stroke: var(--flow); fill: color-mix(in srgb, var(--flow) 12%, var(--surface)); }
+.s-act[data-state="on"] .s-act-impeller { fill: var(--flow); animation: s-spin .9s linear infinite; }
+.s-act[data-state="on"] .s-act-valve-body, .s-act[data-state="on"] .s-act-wheel { stroke: var(--s-green); }
+.s-act[data-state="on"] .s-act-nozzle { fill: var(--flow); }
+.s-act[data-state="on"] .s-act-drops circle { animation: s-fall-small 1s ease-in infinite; }
+.s-act[data-state="on"] .s-act-drops circle:nth-child(2) { animation-delay: .33s; }
+.s-act[data-state="on"] .s-act-drops circle:nth-child(3) { animation-delay: .66s; }
+.s-act[data-state="on"] .s-act-plant { animation: s-act-sway 3.2s ease-in-out infinite; }
+.s-act[data-state="on"] .s-act-chip { background: var(--s-green); box-shadow: 0 6px 16px rgb(31 127 69 / .28); color: #fff; animation: s-act-pop-on .5s cubic-bezier(.3, 1.6, .5, 1); }
+.s-act[data-state="on"] .s-act-i-on { display: inline; }
+:root[data-theme="dark"] .s-act[data-state="on"] .s-act-chip { color: #06140c; }
+
+.s-act[data-state="off"] { border-color: color-mix(in srgb, var(--warning) 45%, var(--s-border)); background: linear-gradient(180deg, var(--warn-soft), var(--surface-muted)); }
+.s-act[data-state="off"] .s-act-valve-body { stroke: var(--warning); }
+.s-act[data-state="off"] .s-act-wheel { stroke: var(--warning); transform: rotate(45deg); }   /* turned shut: an "x" */
+.s-act[data-state="off"] .s-act-mark-off { opacity: 1; transform: scale(1); }
+.s-act[data-state="off"] .s-act-plant { filter: saturate(.35); opacity: .75; }
+.s-act[data-state="off"] .s-act-chip { background: var(--warning); box-shadow: 0 6px 16px rgb(165 92 0 / .22); color: #fff; animation: s-act-pop-off .5s cubic-bezier(.3, 1.6, .5, 1); }
+.s-act[data-state="off"] .s-act-i-off { display: inline; }
+:root[data-theme="dark"] .s-act[data-state="off"] .s-act-chip { color: #1c1204; }
+
+.s-act[data-state="sending"] .s-act-i-wait, .s-act[data-state="unknown"] .s-act-i-wait { display: inline; }
+.s-act[data-state="sending"] .s-act-i-wait { animation: s-spin 1s linear infinite; }
+.s-act[data-state="sending"] .s-act-art { animation: s-act-breathe 1.4s ease-in-out infinite; }
+.s-act[data-state="unknown"] .s-act-art { filter: grayscale(1); opacity: .6; }
+
+@keyframes s-act-sway { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(3deg); } }
+@keyframes s-act-pop-on { 0% { transform: scale(.8); } 100% { transform: scale(1); } }
+@keyframes s-act-pop-off { 0% { transform: scale(.8); } 100% { transform: scale(1); } }
+@keyframes s-act-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+
+/* The switch itself: bigger in Simple mode, with a spring, and a soft glow while on. */
+:root[data-mode="simple"] #actSwitch { width: 74px; min-width: 74px; height: 42px; }
+:root[data-mode="simple"] #actSwitch::after { top: 4px; left: 4px; width: 32px; height: 32px; box-shadow: 0 2px 6px rgb(0 0 0 / .18); transition: transform .35s cubic-bezier(.3, 1.5, .5, 1), background .25s ease; }
+:root[data-mode="simple"] #actSwitch[aria-checked="true"]::after { transform: translateX(32px); }
+:root[data-mode="simple"] #actSwitch[aria-checked="true"] { box-shadow: 0 0 0 5px color-mix(in srgb, var(--success) 16%, transparent); }
+:root[data-mode="simple"] #actState { font-size: 1.05rem; }
+.s-act-title { display: inline-flex; align-items: center; gap: 8px; }
+.s-act-title .si { width: 1.3em; height: 1.3em; color: var(--s-green); }
+
+@media (max-width: 600px) {
+  .s-act { flex-direction: column; align-items: stretch; }
+  .s-act-chip { align-self: center; }
+}
+.page-hidden .s-act * { animation-play-state: paused !important; }
+@media (prefers-reduced-motion: reduce) {
+  .s-act, .s-act * { animation: none !important; }
+  .s-act[data-state="on"] .s-act-drops circle { opacity: 1; }
+}
+
+/* ---- Zone cards ---------------------------------------------------------------------------------------------------- */
+/* A save that worked: "Saved on the rig." in Simple mode, nothing in Complete mode (the owner: remove "Saved on ESP1"). */
+:root[data-mode="complete"] .control-result.zone-saved { display: none; }
+
+/* Auto stage, under Compared with (Complete mode only: .complete-only on the box). */
+.auto-stage { margin-top: 10px; }
+.auto-stage-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; border: 1px dashed var(--s-border); border-radius: 12px; background: var(--surface-muted); }
+.auto-stage-row.is-on { border-style: solid; border-color: color-mix(in srgb, var(--s-green) 45%, var(--s-border)); background: var(--s-green-soft); }
+.auto-stage-row.is-paused { border-style: solid; border-color: color-mix(in srgb, var(--warning) 45%, var(--s-border)); background: var(--warn-soft); }
+.auto-stage-row.is-stopped { border-style: solid; border-color: color-mix(in srgb, var(--danger) 45%, var(--s-border)); }
+.auto-stage-line { display: flex; flex: 1 1 260px; align-items: flex-start; gap: 8px; margin: 0; font-weight: 600; line-height: 1.4; }
+.auto-stage-line .si { margin-top: .12em; color: var(--s-green); }
+.auto-stage-row.is-paused .auto-stage-line .si { color: var(--warning); }
+.auto-stage-row.is-stopped .auto-stage-line .si { color: var(--danger); }
+.auto-stage-actions { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.auto-stage button { display: inline-flex; align-items: center; gap: 6px; }
+.auto-stage-note { margin: 6px 2px 0; }
+
+/* ---- System: the website title (operators only) -------------------------------------------------------------------- */
+.site-preview { display: inline-flex; align-items: center; gap: 10px; margin: 4px 0 14px; padding: 10px 16px 10px 10px; border: 1px dashed var(--s-border); border-radius: 14px; background: var(--sidebar); }
+.site-preview .s-brand-name, .site-preview .s-brand-sub { overflow-wrap: anywhere; }
+
+/* ---- Diagnostics: Download today's log ----------------------------------------------------------------------------- */
+.log-today { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--s-border); border-radius: 14px; background: var(--surface-muted); }
+.log-today button { display: inline-flex; align-items: center; gap: 8px; }
+.log-today .field-note { flex: 1 1 260px; margin: 0; }
+
+/* ==== 25 Nov 2026: the owner's list ===================================================================================== */
+
+/* ---- The dashboard's top row: the status card and the controller chip (the Solar and Battery chips left). ---- */
+.s-row-top { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.s-chips { grid-template-columns: minmax(0, 1fr); align-content: stretch; }
+.s-chips > .s-chip { height: 100%; }
+@media (max-width: 1100px) { .s-row-top { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---- AC pump start reminder (#sActAcWait, #forceAcWait, #pulseAcWait, #holdAcWait, #exAcWait) ----------------------
+   data-state: starting / unconfirmed (amber: the selector lever rocks, the blades wait) and running (green: the blades
+   spin, a check pops in). Words carry every state too, so colour is never the only signal. */
+.ac-wait { display: flex; align-items: center; gap: 14px; margin: 12px 0 4px; padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--s-border)); border-radius: 16px; background: linear-gradient(100deg, var(--warn-soft), var(--surface)); box-shadow: var(--shadow); }
+.ac-wait[hidden] { display: none; }
+.ac-wait-art { width: 52px; height: 52px; flex: none; overflow: visible; }
+.ac-wait-ring { fill: var(--surface); stroke: var(--warning); stroke-width: 3; }
+.ac-wait-blades { fill: var(--warning); transform-box: fill-box; transform-origin: 50% 50%; }
+.ac-wait-lever path { stroke: var(--warning); stroke-width: 3; stroke-linecap: round; }
+.ac-wait-lever circle { fill: var(--warning); }
+.ac-wait-lever { transform-box: view-box; transform-origin: 24px 44px; }
+.ac-wait-check { opacity: 0; transform-box: fill-box; transform-origin: 50% 50%; transform: scale(.3); }
+.ac-wait-check circle { fill: var(--s-green); }
+.ac-wait-check path { fill: none; stroke: #fff; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.ac-wait-words { display: grid; gap: 2px; min-width: 0; }
+.ac-wait-title { color: var(--warning); font-size: 1.02rem; }
+.ac-wait-text { color: var(--muted); font-size: .88rem; line-height: 1.45; }
+.ac-wait[data-state="running"] { border-color: color-mix(in srgb, var(--s-green) 45%, var(--s-border)); background: linear-gradient(100deg, var(--s-green-soft), var(--surface)); }
+.ac-wait[data-state="running"] .ac-wait-ring { stroke: var(--s-green); }
+.ac-wait[data-state="running"] .ac-wait-blades { fill: var(--s-green); }
+.ac-wait[data-state="running"] .ac-wait-lever { opacity: 0; }
+.ac-wait[data-state="running"] .ac-wait-check { opacity: 1; transform: scale(1); transition: opacity .3s ease, transform .45s cubic-bezier(.3, 1.6, .5, 1); }
+.ac-wait[data-state="running"] .ac-wait-title { color: var(--s-green); }
+:root[data-theme="dark"] .ac-wait-check path { stroke: #06140c; }
+@media (prefers-reduced-motion: no-preference) {
+  .ac-wait:not([hidden]) { animation: ac-in .35s cubic-bezier(.3, 1.3, .5, 1); }
+  .ac-wait:is([data-state="starting"], [data-state="unconfirmed"]) .ac-wait-lever { animation: ac-lever 1.6s ease-in-out infinite; }
+  .ac-wait:is([data-state="starting"], [data-state="unconfirmed"]) .ac-wait-blades { animation: ac-nudge 1.6s ease-in-out infinite; }
+  .ac-wait:is([data-state="starting"], [data-state="unconfirmed"]) { animation: ac-in .35s cubic-bezier(.3, 1.3, .5, 1), ac-breathe 2.4s ease-in-out .35s infinite; }
+  .ac-wait[data-state="running"] .ac-wait-blades { animation: s-spin .6s linear infinite; }
+}
+@keyframes ac-in { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes ac-lever { 0%, 100% { transform: rotate(-28deg); } 50% { transform: rotate(28deg); } }
+@keyframes ac-nudge { 0%, 70%, 100% { transform: rotate(0deg); } 80% { transform: rotate(18deg); } 90% { transform: rotate(-8deg); } }
+@keyframes ac-breathe { 0%, 100% { box-shadow: var(--shadow); } 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning) 18%, transparent), var(--shadow); } }
+.page-hidden .ac-wait, .page-hidden .ac-wait * { animation-play-state: paused !important; }
+/* The system picture's pump while its motor is still starting (ESP1 "AC on"): the body pulses amber. */
+.s-dg-pump.starting .s-dg-pump-body { stroke: var(--warning); fill: color-mix(in srgb, var(--warning) 12%, var(--surface)); }
+.s-dg-pump.starting .s-dg-state { fill: var(--warning); }
+@media (prefers-reduced-motion: no-preference) {
+  .s-dg-pump.starting .s-dg-pump-body { animation: s-act-breathe 1.2s ease-in-out infinite; }
+}
+
+/* ---- Zone cards: Today's "Not watered yet" / "Watered" as a pill (the owner: highlight it) -------------------------- */
+.zt-pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 800; line-height: 1.35; }
+.zt-pill[data-state="todo"] { background: var(--warn-soft); color: var(--warning); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--warning) 55%, transparent); }
+.zt-pill[data-state="done"] { background: var(--s-green); color: #fff; box-shadow: 0 3px 10px rgb(31 127 69 / .22); }
+.zt-pill[data-state="manual"], .zt-pill[data-state="off"] { background: color-mix(in srgb, var(--unknown) 16%, transparent); color: var(--muted); }
+:root[data-theme="dark"] .zt-pill[data-state="done"] { color: #06140c; }
+@media (prefers-reduced-motion: no-preference) {
+  .zt-pill { animation: zt-pop .45s cubic-bezier(.3, 1.6, .5, 1); }
+  .zt-pill[data-state="todo"] { animation: zt-pop .45s cubic-bezier(.3, 1.6, .5, 1), zt-glow 2.6s ease-in-out .45s 3; }
+}
+@keyframes zt-pop { from { transform: scale(.7); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes zt-glow { 0%, 100% { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--warning) 55%, transparent); } 50% { box-shadow: inset 0 0 0 1.5px var(--warning), 0 0 0 4px color-mix(in srgb, var(--warning) 16%, transparent); } }
+
+/* ---- Edit settings: the Automatic settings group, and the Manual hint shown instead of it ------------------------- */
+.auto-settings { display: grid; gap: 14px; margin: 4px 0 2px; padding: 14px 16px 16px; border: 1px solid color-mix(in srgb, var(--s-green) 35%, var(--s-border)); border-radius: 16px; background: color-mix(in srgb, var(--s-green-soft) 55%, var(--surface)); }
+.auto-settings[hidden] { display: none; }
+.auto-settings > fieldset { margin: 0; }
+.auto-settings-head { display: grid; gap: 2px; padding-bottom: 8px; border-bottom: 1px dashed color-mix(in srgb, var(--s-green) 35%, var(--s-border)); }
+.auto-settings-head h5 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; color: var(--s-green); font-size: 1.05rem; font-weight: 800; letter-spacing: .01em; }
+.auto-settings-head h5 .si { width: 1.25em; height: 1.25em; }
+.auto-settings-note { margin: 0; color: var(--muted); font-size: .86rem; }
+.manual-hint { display: flex; align-items: flex-start; gap: 10px; margin: 4px 0 2px; padding: 12px 14px; border: 1px dashed var(--warning); border-radius: 14px; background: var(--warn-soft); line-height: 1.45; }
+.manual-hint[hidden] { display: none; }
+.manual-hint .si { margin-top: .1em; color: var(--warning); }
+@media (prefers-reduced-motion: no-preference) {
+  .auto-settings.is-revealed, .manual-hint:not([hidden]) { animation: fold-in .28s ease-out; }
+}
+
+/* ---- A column's changes waiting for the system (offline) ---------------------------------------------------------- */
+.zone-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; padding: 10px 12px; border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--s-border)); border-radius: 14px; background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.zone-pending[hidden] { display: none; }
+.zone-pending > .si { color: var(--accent); }
+.zone-pending p { flex: 1 1 220px; margin: 0; font-size: .88rem; line-height: 1.45; }
+.zone-pending button { min-height: 34px; padding: 5px 12px; }
+@media (prefers-reduced-motion: no-preference) {
+  .zone-pending:not([hidden]) > .si { animation: s-spin 4s linear infinite; }
+}
+
+/* ---- Crop profiles: an (i) on every column heading ----------------------------------------------------------------- */
+.th-info { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+/* ---- User Management: each account as a header, its details, then its actions in labelled groups ------------------
+   (the owner: "properly arrange and add a small i on restrict, block and delete"). */
+.user-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 12px 16px; }
+.user-row > .user-row-info { grid-column: 1; }
+.user-row > .device-status { grid-column: 2; grid-row: 1; justify-self: end; }
+.user-row > .user-actions { grid-column: 1 / -1; }
+.user-row-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.user-avatar { display: inline-grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 999px; background: var(--s-green-soft); color: var(--s-green); font-weight: 800; }
+.user-row.is-danger .user-avatar { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.user-row.is-waiting .user-avatar { background: var(--warn-soft); color: var(--warning); }
+.user-row-names { display: grid; min-width: 0; }
+.user-row-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 6px; font-size: .86rem; }
+.user-grants { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.user-grant { padding: 2px 10px; border-radius: 999px; background: var(--s-green-soft); color: var(--s-green); font-size: .78rem; font-weight: 700; }
+.user-grant.is-extra { background: var(--mix-soft); color: var(--mix); }
+.user-actions { display: grid; gap: 8px; padding-top: 12px; border-top: 1px dashed var(--s-border); }
+.ua-group { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); align-items: center; gap: 6px 12px; }
+.ua-label { color: var(--muted); font-size: .78rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+.ua-buttons { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.ua-group.is-account { padding: 8px 10px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 5%, transparent); }
+.user-row .btn-with-info { gap: 4px; }
+@media (max-width: 600px) {
+  .ua-group { grid-template-columns: minmax(0, 1fr); }
+  .user-row { grid-template-columns: minmax(0, 1fr); }
+  .user-row > .device-status { grid-column: 1; grid-row: auto; justify-self: start; }
+}
+
+/* ---- User Management: the operator role (add another operator, or hand it over, confirmed by an emailed code) ------- */
+.op-panel { display: grid; gap: 14px; margin-bottom: 20px; padding: 18px 20px; border: 1px solid color-mix(in srgb, var(--s-green) 40%, var(--s-border)); border-radius: 18px; background: linear-gradient(135deg, var(--s-green-soft), var(--surface) 60%); box-shadow: var(--shadow); }
+.op-panel h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; color: var(--s-green); }
+.op-panel h3 .si { width: 1.3em; height: 1.3em; }
+.op-panel p { margin: 0; line-height: 1.5; }
+.op-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.op-list li { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border: 1px solid var(--s-border); border-radius: 999px; background: var(--surface); font-size: .9rem; }
+.op-list .user-avatar { width: 28px; height: 28px; font-size: .8rem; }
+.op-form { display: grid; grid-template-columns: minmax(12rem, 1.3fr) minmax(12rem, 1fr) auto; align-items: end; gap: 12px; }
+.op-choice { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 6px 12px 10px; border: 1px solid var(--s-border); border-radius: 12px; background: var(--surface); }
+.op-choice legend { padding: 0 6px; color: var(--muted); font-size: .84rem; font-weight: 600; }
+.op-choice label { display: flex; flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-weight: 600; }
+/* Without this, the display:flex above beats label[hidden] (same weight, later), and the backup operator saw Hand over. */
+.op-choice label[hidden] { display: none; }
+.op-choice input { width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--s-green); }
+.op-form > button, .op-code > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.op-code { display: grid; grid-template-columns: minmax(9rem, 12rem) max-content max-content; justify-content: start; align-items: end; gap: 12px; padding: 14px; border: 1px dashed var(--s-green); border-radius: 14px; background: var(--surface); }
+.op-code[hidden] { display: none; }
+.op-code input { font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 1.35rem; letter-spacing: .35em; text-align: center; }
+.op-code-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .86rem; }
+/* Step down (26 Nov 2026): a button under the operators, only while another operator stays. */
+.op-stepdown { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; color: var(--muted); font-size: .88rem; }
+.op-stepdown[hidden] { display: none; }
+.op-stepdown button { display: inline-flex; align-items: center; gap: 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  .op-code:not([hidden]), .op-stepdown:not([hidden]) { animation: fold-in .3s ease-out; }
+}
+@media (max-width: 760px) {
+  .op-form, .op-code { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---- Simple mode's extras in Complete mode too (the owner: "copy what's on the simple mode to complete mode") ------
+   The folds that used to be Simple-only (Restart a board, the crop profiles, the nutrient boxes) work in both modes. */
+.s-collapsible:not(.s-open) > :not(.s-collapse-toggle) { display: none; }
+.s-collapsible:not(.s-open) { padding-top: 14px; padding-bottom: 14px; }
+.s-collapsible:not(.s-open) > .s-collapse-toggle { margin: 0; }
+#cropLibrary:not(.s-open) > :is(#cropEditorNew, #cropList, #cropRemoved, #cropLibraryNote),
+#cropLibrary:not(.s-open) #cropAddBtn { display: none; }
+#forceRunForm:not(.s-doses-open) #forceDoseFieldset,
+#forceRunForm:not(.s-doses-open) #forceDoseFieldset + .field-note { display: none; }
+:root[data-mode="complete"] #actSwitch { width: 74px; min-width: 74px; height: 42px; }
+:root[data-mode="complete"] #actSwitch::after { top: 4px; left: 4px; width: 32px; height: 32px; box-shadow: 0 2px 6px rgb(0 0 0 / .18); transition: transform .35s cubic-bezier(.3, 1.5, .5, 1), background .25s ease; }
+:root[data-mode="complete"] #actSwitch[aria-checked="true"]::after { transform: translateX(32px); }
+:root[data-mode="complete"] #actSwitch[aria-checked="true"] { box-shadow: 0 0 0 5px color-mix(in srgb, var(--success) 16%, transparent); }
+
+/* ---- Simple mode, simpler (the owner: "summarize everything, only the essentials, simplified text, make it clear") --
+   What is folded or left out here is all still in Complete mode. Each card's This week is shown in Simple mode too again
+   since 26 Nov 2026 (the owner: "In simple mode, zone profiles, each card, can you show the This week calendar"). */
+:root[data-mode="simple"] .zone-block:not(.s-details-open) .zone-now > .reading-grid,
+:root[data-mode="simple"] .zone-fold { display: none; }
+:root[data-mode="simple"] .zone-today-line.zt-sub { display: none; }
+.zone-details-toggle { display: none; }
+:root[data-mode="simple"] .zone-details-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 14px; border-radius: 999px; font-size: .86rem; }
+:root[data-mode="simple"] .zone-details-toggle .s-chev { transition: transform .25s ease; }
+:root[data-mode="simple"] .zone-block.s-details-open .zone-details-toggle .s-chev { transform: rotate(180deg); }
+:root[data-mode="simple"] .zone-block:not(.s-details-open) .zone-now > .zone-compare { display: none; }
+:root[data-mode="simple"] #forceDelayLabel { display: none; }
+#helpShowAll { display: none; }
+:root[data-mode="simple"] #helpShowAll:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; margin: 6px 0 14px; }
+#helpShowAll[aria-expanded="true"] .si { transform: rotate(180deg); }
+
+/* ---- More motion everywhere (the owner: "add more animations in UI"), all off for "reduce motion" ------------------
+   Cards rise in one after another when a tab opens; buttons press in; pills, badges and chips pop when they change;
+   switches spring; the status icon and the brand leaf breathe. Nothing moves while the page is hidden. */
+@media (prefers-reduced-motion: no-preference) {
+  /* .is-entering: set by markViewEntering() in script.js for under a second when a tab opens, so a card rebuilt later
+     (a report, a presence change) doesn't rise in again. */
+  .view.is-entering :is(.s-card, .s-chip, .panel, .zone-block, .crop-card, .user-row, .request-panel, .help-group, .op-panel, .emergency-panel) { animation: rise-in .5s cubic-bezier(.2, .8, .3, 1) both; }
+  .view.is-entering :is(.s-row, .s-dash, .reading-panels, #dynamic-zones-container, .user-group, #cropList, #controlsBody) > :nth-child(2) { animation-delay: .06s; }
+  .view.is-entering :is(.s-row, .s-dash, .reading-panels, #dynamic-zones-container, .user-group, #cropList, #controlsBody) > :nth-child(3) { animation-delay: .12s; }
+  .view.is-entering :is(.s-row, .s-dash, .reading-panels, #dynamic-zones-container, .user-group, #cropList, #controlsBody) > :nth-child(4) { animation-delay: .18s; }
+  .view.is-entering :is(.s-row, .s-dash, .reading-panels, #dynamic-zones-container, .user-group, #cropList, #controlsBody) > :nth-child(5) { animation-delay: .24s; }
+  .view.is-entering :is(.s-row, .s-dash, .reading-panels, #dynamic-zones-container, .user-group, #cropList, #controlsBody) > :nth-child(n+6) { animation-delay: .3s; }
+  button:active:not(:disabled) { transform: translateY(1px) scale(.97); transition-duration: .06s; }
+  .s-card, .panel, .zone-block, .crop-card, .user-row { transition: box-shadow .25s ease, transform .25s ease, border-color .25s ease; }
+  .s-card:hover, .zone-block:hover, .crop-card:hover { box-shadow: 0 16px 34px rgb(30 70 40 / .14); }
+  .device-status, .s-pill, .zone-ops-pill, .s-act-chip, .zone-col-tag { transition: background .3s ease, color .3s ease; }
+  .device-status.active, .device-status.warn { animation: zt-pop .4s cubic-bezier(.3, 1.6, .5, 1); }
+  .s-status-icon { animation: breathe 3.6s ease-in-out infinite; }
+  .s-status[data-tone="run"] .s-status-icon .si { animation: s-spin 2.4s linear infinite; }
+  .s-brand-mark { animation: leaf-sway 6s ease-in-out infinite; transform-origin: 50% 90%; }
+  .tab .tab-icon { transition: transform .25s cubic-bezier(.3, 1.5, .5, 1); }
+  .tab:hover .tab-icon, .tab.active .tab-icon { transform: scale(1.15) rotate(-6deg); }
+  .info-icon { transition: transform .2s cubic-bezier(.3, 1.6, .5, 1), background .2s ease; }
+  .info-icon:hover { transform: scale(1.18); }
+  #infoPopover:not([hidden]) { animation: pop-in .22s cubic-bezier(.3, 1.4, .5, 1); }
+  details[open] > :not(summary) { animation: fold-in .25s ease-out; }
+  .switch::after { transition: transform .35s cubic-bezier(.3, 1.5, .5, 1), background .25s ease; }
+  .s-bar > span, .gauge-fill { transition: width .9s cubic-bezier(.3, .7, .3, 1), stroke-dashoffset .9s cubic-bezier(.3, .7, .3, 1); }
+  .control-result:not(:empty) { animation: fold-in .25s ease-out; }
+  .zone-pending:not([hidden]), .manual-hint:not([hidden]) { animation: fold-in .28s ease-out; }
+}
+@keyframes rise-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+@keyframes leaf-sway { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(3deg); } }
+@keyframes pop-in { from { opacity: 0; transform: translateY(4px) scale(.95); } to { opacity: 1; transform: none; } }
+.page-hidden .s-status-icon, .page-hidden .s-brand-mark, .page-hidden .zt-pill { animation-play-state: paused !important; }
+
+/* ---- Manual/Test, System and Diagnostics (26 Nov 2026, the owner: "improve the UI of Manual/test, System and Diagnostics
+   tab. Like for Clock in system, make a clock shape ... for watering thresholds make it hover") -------------------------- */
+.sys-card h3 .si, .mt-card h3 .si { width: 1.35em; height: 1.35em; padding: 5px; border-radius: 10px; background: var(--s-green-soft); color: var(--s-green); box-sizing: content-box; }
+.sys-card > .hint, .mt-card > .hint { margin-bottom: 14px; }
+.sys-sub { display: flex; align-items: center; gap: 8px; margin: 18px 0 10px; color: var(--muted); font-size: .8rem; letter-spacing: .06em; text-transform: uppercase; }
+.sys-sub::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+/* The clock face: the system's own time, ticking (renderSysClockFace()). */
+.sys-clock { display: flex; flex-wrap: wrap; align-items: center; gap: 18px 28px; }
+.clock-face { flex: none; width: 168px; height: 168px; overflow: visible; filter: drop-shadow(0 8px 16px rgb(30 70 40 / .14)); }
+.cf-rim { fill: color-mix(in srgb, var(--s-green) 18%, var(--surface)); stroke: var(--s-green); stroke-width: 3; }
+.cf-face { fill: var(--surface); stroke: var(--s-border); stroke-width: 1; }
+.cf-tick { stroke: var(--muted); stroke-width: 1.2; opacity: .55; }
+.cf-tick-major { stroke: var(--text); stroke-width: 3; stroke-linecap: round; }
+.cf-num { fill: var(--text); font-size: 15px; font-weight: 700; font-family: "IBM Plex Sans", system-ui, sans-serif; }
+.cf-hour, .cf-minute { stroke: var(--text); stroke-linecap: round; }
+.cf-hour { stroke-width: 6; }
+.cf-minute { stroke-width: 4; }
+.cf-second { stroke: var(--danger); stroke-width: 2; stroke-linecap: round; }
+.cf-hub { fill: var(--danger); stroke: var(--surface); stroke-width: 2; }
+.cf-unknown { display: none; fill: var(--muted); font-size: 46px; font-weight: 800; }
+.clock-face.is-unknown .cf-hands, .clock-face.is-unknown .cf-hub { display: none; }
+.clock-face.is-unknown .cf-unknown { display: inline; }
+.clock-face.is-unknown .cf-rim { fill: var(--surface-muted); stroke: var(--unknown); }
+.sys-clock-read { display: grid; gap: 4px; min-width: 0; }
+.sys-clock-time { margin: 0; color: var(--s-green); font-size: clamp(2rem, 6vw, 2.8rem); font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.sys-clock-day { margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+.sys-clock-read .now-list { margin: 4px 0 0; }
+
+/* Watering thresholds: a card each, its meaning in a bubble when pointed at, tapped or focused (.th-tip). */
+.th-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin: 4px 0 16px; }
+.th-card { position: relative; display: grid; gap: 10px; padding: 14px; border: 1px solid var(--s-border); border-radius: 16px; background: color-mix(in srgb, var(--s-green) 4%, var(--surface)); cursor: help; transition: border-color .2s ease, box-shadow .2s ease, transform .2s ease; }
+/* The [hidden] gotcha: display:grid above must never beat a hidden card (Too wet, Soil stop and the pause, by firmware). */
+.th-card[hidden] { display: none; }
+.th-card:hover, .th-card:focus-within { border-color: var(--s-green); box-shadow: 0 10px 24px rgb(30 70 40 / .12); transform: translateY(-2px); }
+.th-head { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 700; }
+.th-head .si { color: var(--s-green); }
+.th-field { display: flex; align-items: center; gap: 8px; }
+.th-field input { min-width: 0; font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.th-unit { flex: none; color: var(--muted); font-weight: 700; }
+.th-tip { position: absolute; z-index: 6; bottom: calc(100% + 10px); left: 10px; right: 10px; padding: 10px 12px; border-radius: 12px; background: var(--text); color: var(--surface); font-size: .86rem; font-weight: 600; line-height: 1.4; box-shadow: 0 12px 28px rgb(0 0 0 / .22);
+  opacity: 0; visibility: hidden; transform: translateY(6px); transition: opacity .18s ease, transform .18s ease, visibility .18s; pointer-events: none; }
+.th-tip::after { content: ""; position: absolute; top: 100%; left: 22px; border: 7px solid transparent; border-top-color: var(--text); }
+.th-card:hover .th-tip, .th-card:focus-within .th-tip { opacity: 1; visibility: visible; transform: none; }
+.th-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.th-actions .field-note { flex: 1; min-width: 220px; }
+
+/* Manual/Test: the hold buttons in three groups. */
+.hold-groups { display: grid; gap: 14px; margin-top: 6px; }
+.hold-group { padding: 12px 14px 14px; border: 1px solid var(--s-border); border-radius: 16px; background: color-mix(in srgb, var(--s-green) 3%, var(--surface)); }
+.hold-group h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .92rem; }
+.hold-group h4 .si { color: var(--s-green); }
+.hold-group.is-danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--s-border)); background: color-mix(in srgb, var(--danger) 5%, var(--surface)); }
+.hold-group.is-danger h4, .hold-group.is-danger h4 .si { color: var(--danger); }
+.hold-group .hold-grid { margin-top: 0; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+
+/* Diagnostics: cards with an icon and a dot for their worst value, values coloured by meaning, rows ruled. */
+.diagnostic-card h3 { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; color: var(--text); font-size: .95rem; letter-spacing: 0; text-transform: none; }
+.diagnostic-card h3 > .si { flex: none; color: var(--s-green); }
+.diagnostic-card h3 > span:not(.diag-dot) { min-width: 0; }
+.diag-dot { flex: none; width: 10px; height: 10px; margin-left: auto; border-radius: 50%; background: color-mix(in srgb, var(--unknown) 60%, transparent); }
+.diagnostic-card[data-tone="good"] .diag-dot { background: var(--success); }
+.diagnostic-card[data-tone="warn"] .diag-dot { background: var(--warning); }
+.diagnostic-card[data-tone="bad"] .diag-dot { background: var(--danger); box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 18%, transparent); }
+.diagnostic-card[data-tone="bad"] { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.diagnostic-card dl { gap: 0 12px; }
+.diagnostic-card dt, .diagnostic-card dd { padding: 7px 0; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+.diagnostic-card dt:first-of-type, .diagnostic-card dd:first-of-type { border-top: 0; }
+.diagnostic-card dd { font-family: "IBM Plex Sans", system-ui, sans-serif; font-weight: 600; font-variant-numeric: tabular-nums; }
+.diagnostic-card dd.dv-good { color: var(--success); }
+.diagnostic-card dd.dv-warn { color: color-mix(in srgb, var(--warning) 80%, var(--text)); }
+.diagnostic-card dd.dv-bad { color: var(--danger); font-weight: 800; }
+.diagnostic-card dd.dv-muted { color: var(--muted); font-weight: 500; }
+.health-list li { display: flex; align-items: flex-start; gap: 10px; }
+.health-list li > .si { flex: none; margin-top: .15em; color: var(--muted); }
+.health-list li.ok > .si { color: var(--success); }
+.health-list li.warn > .si { color: var(--warning); }
+.health-list li.bad > .si { color: var(--danger); }
+@media (max-width: 600px) {
+  .clock-face { width: 140px; height: 140px; }
+  .sys-clock { justify-content: center; text-align: center; }
+  .sys-clock-read .now-list { justify-content: center; text-align: left; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .th-card, .th-tip { transition: none; }
+  .th-card:hover, .th-card:focus-within { transform: none; }
 }

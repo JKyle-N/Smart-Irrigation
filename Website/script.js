@@ -33,7 +33,10 @@
  *   EMERGENCY_STOP     {}   no confirmation dialog, never held back by the rig lock or the cooldown. Since 6 Nov
  *                        2026 it, DISABLE_ACTUATIONS and CANCEL_FORCE are not sent while ESP1 isn't reporting (see
  *                        stopOfflineReason()), and the rules refuse them when ESP1's last report is over 3 minutes old
- *   RECOVER            { action: "hold"|"release"|"irrigate"|"normal" }   only while a fault is held
+ *   RECOVER            { action: "hold"|"release"|"irrigate"|"normal" }   only while a fault is held. Also the
+ *                        website's LINK PING (19 Nov 2026): { action: "ping" }, which every ESP1 build refuses without
+ *                        doing anything ("no held fault to recover from" / "action must be ..."), and ESP1 Plan B
+ *                        answers "completed" with "pong|state|manual|block|uptime". See esp1Online() and sendLinkPing().
  *   ESTOP_RECOVER      {}   only while stopped (EMERGENCY_STOP) and no fault is held
  *   ENABLE_ACTUATIONS  {}   the one escape hatch checked first, gated on nothing
  *   DISABLE_ACTUATIONS {}   monitoring keeps running
@@ -94,6 +97,13 @@
  * and no pH Up/Down dosing target anywhere -- pH is validation-only in the current design; the pH
  * pumps are reachable only via TEST_PULSE's manual, operator-confirmed pulse.
  */
+
+/* This website's own release, shown in Diagnostics next to the firmware name (2 Dec 2026).
+ * Until now nothing in the deployed site identified it -- the release was only named in prose in
+ * Website\README.md, so "which script.js is actually live?" could not be answered from the site
+ * itself. That is exactly the question nobody could answer after the OneDrive conflict of
+ * 27-30 Nov 2026. BUMP THIS ON EVERY DEPLOY, same discipline as the firmware's own name string. */
+const SITE_RELEASE = "2026-12-02.2";
 
 const cropDatabase = {
   pechay: { seedling: { n: 70, p: 35, k: 110, ph: 6.0, ec: 1.0, moisture: 65 }, vegetative: { n: 140, p: 50, k: 210, ph: 6.5, ec: 1.5, moisture: 75 } },
@@ -179,11 +189,175 @@ function cropLabel(crop) {
 
 // The crop and stage a column is compared with: its saved choice, or, when that is gone from the list (removed on
 // another device, or not loaded yet), the first there is. Only for showing: nothing is written.
+// With an auto stage on (19 Nov 2026), the stage is the one its day count has reached (autoStageState()).
 function zoneCrop(zone) {
   const library = cropLibrary();
   const crop = library.find(c => c.key === zone.defaultCrop) || library[0] || null;
-  const stage = crop ? (crop.stages.find(s => s.key === zone.defaultStage) || crop.stages[0] || null) : null;
+  let stage = crop ? (crop.stages.find(s => s.key === zone.defaultStage) || crop.stages[0] || null) : null;
+  const auto = crop ? autoStageState(zone, crop) : null;
+  if (auto?.valid) stage = auto.stage;
   return { crop, stage };
+}
+
+/* ---- Auto stage (19 Nov 2026, the owner) ---------------------------------------------------------------------------
+ * "Add an auto change stage with Start (Day 1), Pause, End ... not accessible if you haven't put Days on the crop
+ * profile of the crop you use on that column; if all stages are not input, still not accessible, unless you put 0 to
+ * skip ... it counts the days on that stage before evolving to the next stage ... and stops on the last stage until you
+ * remove it or change crop." Complete mode only; website only, like the crop and stage it moves (ESP1 never sees them).
+ * irrigation/config/zones/<id>/autoStage = { crop, from, start, pausedOn, pausedDays, by, at }:
+ *   crop        the crop it was started for (another crop on the column ends it)
+ *   from        the stage Day 1 is the first day of: the stage selected when Start was pressed (the owner's choice)
+ *   start       Day 1, by the rig's own date (yyyymmdd), the clock the day plan uses too
+ *   pausedOn    the rig's date it was paused on (0 = counting)
+ *   pausedDays  whole days spent paused before that
+ * The stage is worked out from these wherever it is needed, so every page agrees. A page that may edit zones also writes
+ * it to the column's saved `stage` when it moves on (syncAutoStages()), so the activity log and Simple mode follow. */
+function stageDaysMissing(crop) {
+  return (crop?.stages || []).filter(s => !Number.isInteger(Number(s.days)) || s.days === null || s.days === "" || Number(s.days) < 0);
+}
+
+// The stages an auto stage started at `fromKey` goes through, with their days; 0-day stages are skipped.
+function autoStagePath(crop, fromKey) {
+  const at = (crop?.stages || []).findIndex(s => s.key === fromKey);
+  if (at < 0) return [];
+  return crop.stages.slice(at).filter(s => Number(s.days) > 0).map(s => ({ stage: s, days: Number(s.days) }));
+}
+
+// Why Start isn't available for this column right now ("" = it is).
+function autoStageBlock(zone) {
+  const { crop, stage } = zoneCrop(zone);
+  if (!crop || !stage) return "Pick a crop and a stage first.";
+  const missing = stageDaysMissing(crop);
+  if (missing.length) {
+    return `Give every stage of ${cropLabel(crop)} its Days in Crop profiles first (0 skips a stage). No Days yet: ${missing.map(s => s.name).join(", ")}.`;
+  }
+  if (!autoStagePath(crop, stage.key).length) return `Every stage from ${stage.name} on has 0 days. Give at least one of them some days.`;
+  return "";
+}
+
+// The running auto stage, or null when the column has none. valid:false (with why) when it can't be followed any more.
+function autoStageState(zone, cropArg) {
+  const a = zone?.autoStage;
+  if (!a || typeof a !== "object") return null;
+  const crop = cropArg || findCrop(zone.defaultCrop);
+  const today = rigTodayYmd();
+  const bad = why => ({ valid: false, why, paused: Boolean(a.pausedOn) });
+  if (!crop || a.crop !== crop.key) return bad("the column's crop has changed");
+  if (!validYmd(a.start)) return bad("its start date can't be read");
+  if (stageDaysMissing(crop).length) return bad(`a stage of ${cropLabel(crop)} has no Days any more`);
+  const path = autoStagePath(crop, a.from);
+  if (!path.length) return bad("the stage it started from is gone, or every stage from it on has 0 days");
+  const paused = validYmd(a.pausedOn);
+  const pausedNow = paused ? Math.max(0, ymdToDayNumber(today) - ymdToDayNumber(a.pausedOn)) : 0;
+  const elapsed = Math.max(0, ymdToDayNumber(today) - ymdToDayNumber(a.start) - Math.max(0, Number(a.pausedDays) || 0) - pausedNow);
+  let left = elapsed, index = 0;
+  while (index < path.length - 1 && left >= path[index].days) { left -= path[index].days; index++; }
+  const step = path[index];
+  const last = index === path.length - 1;
+  // The day the next stage begins: today plus what is left of this one (later while paused, so not given then).
+  const nextOn = !last && !paused ? ymdAddDays(today, step.days - left) : 0;
+  return {
+    valid: true, paused, pausedOn: paused ? Number(a.pausedOn) : 0, day: elapsed + 1,
+    stage: step.stage, stageDay: Math.min(left + 1, step.days), stageDays: step.days, beyond: last && left >= step.days,
+    last, next: last ? null : path[index + 1].stage, nextOn
+  };
+}
+
+// One line, in words, for the card.
+function autoStageText(zone) {
+  const s = autoStageState(zone);
+  if (!s) return "";
+  if (!s.valid) return `Auto stage stopped: ${s.why}. End it, then start it again if you want it.`;
+  const where = s.beyond ? `${s.stage.name}, the last stage: it stays here until you end auto stage or change crop`
+    : `${s.stage.name}, day ${s.stageDay} of ${s.stageDays}${s.last ? " (the last stage: it stays here after that)" : ""}`;
+  if (s.paused) return `Auto stage paused since ${ymdLabel(s.pausedOn)}, on day ${s.day}: ${where}.`;
+  return `Auto stage · day ${s.day} · ${where}${s.next ? `. ${s.next.name} from ${ymdLabel(s.nextOn)}` : ""}.`;
+}
+
+function writeAutoStage(zone, autoStage, extra = {}, activity = "") {
+  if (!hasZoneEditAccess()) { setCommandStatus(NO_ZONE_EDIT_TITLE, "error"); return Promise.resolve(false); }
+  return db.ref(`irrigation/config/zones/${zone.id}`).update({
+    name: zone.name, crop: zone.defaultCrop, autoStage, updatedAt: firebase.database.ServerValue.TIMESTAMP, ...extra
+  }).then(() => { if (activity) logActivity(activity); return true; })
+    .catch(error => { zoneNote(zone.id)(`Auto stage not saved: ${error.message}`, true); return false; });
+}
+
+function startAutoStage(zone) {
+  const block = autoStageBlock(zone);
+  if (block) { zoneNote(zone.id)(block, true); return; }
+  const { crop, stage } = zoneCrop(zone);
+  const path = autoStagePath(crop, stage.key);
+  const plan = path.map((p, i) => `${p.stage.name} ${p.days} day${p.days === 1 ? "" : "s"}${i === path.length - 1 ? " (then stays)" : ""}`).join(" → ");
+  if (!confirm(`Start auto stage for column ${zone.id} (${cropLabel(crop)})? Today is day 1 of ${stage.name}.\n\n${plan}\n\nThe stage then changes by itself. Pause or End it any time.`)) return;
+  const autoStage = { crop: crop.key, from: stage.key, start: rigTodayYmd(), pausedOn: 0, pausedDays: 0, by: (myDisplayName() || "Unknown").slice(0, 60), at: firebase.database.ServerValue.TIMESTAMP };
+  writeAutoStage(zone, autoStage, { stage: stage.key }, `Column ${zone.id}: auto stage started (${cropLabel(crop)}, day 1 of ${stage.name})`);
+}
+
+function pauseAutoStage(zone, pause) {
+  const a = zone.autoStage;
+  const s = autoStageState(zone);
+  if (!a || !s?.valid || s.paused === pause) return;
+  const today = rigTodayYmd();
+  const next = pause
+    ? { ...a, pausedOn: today, at: firebase.database.ServerValue.TIMESTAMP }
+    : { ...a, pausedOn: 0, pausedDays: (Number(a.pausedDays) || 0) + Math.max(0, ymdToDayNumber(today) - ymdToDayNumber(a.pausedOn)), at: firebase.database.ServerValue.TIMESTAMP };
+  writeAutoStage(zone, next, {}, `Column ${zone.id}: auto stage ${pause ? "paused" : "resumed"} (day ${s.day}, ${s.stage.name})`);
+}
+
+function endAutoStage(zone) {
+  const s = autoStageState(zone);
+  const keep = s?.valid ? s.stage : zoneCrop(zone).stage;
+  if (!confirm(`End auto stage for column ${zone.id}? It keeps ${keep ? keep.name : "its stage"}, and you pick the stage by hand again.`)) return;
+  writeAutoStage(zone, null, keep ? { stage: keep.key } : {}, `Column ${zone.id}: auto stage ended${keep ? ` (stays ${keep.name})` : ""}`);
+}
+
+// Fills a card's auto stage box: the line, and the buttons for an account that may edit zones.
+function renderAutoStage(zone) {
+  const box = document.getElementById(`autoStage${zone.id}`);
+  if (!box) return;
+  const s = autoStageState(zone);
+  const canEdit = hasZoneEditAccess();
+  const key = JSON.stringify([s ? [s.valid, s.paused, s.day, s.stage?.key, s.stageDay, s.nextOn] : null, canEdit, canEdit && !s ? autoStageBlock(zone) : ""]);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  const icon = name => `<svg class="si" aria-hidden="true"><use href="#si-${name}"/></svg>`;
+  if (!s) {
+    if (!canEdit) { box.innerHTML = ""; box.hidden = true; return; }
+    const block = autoStageBlock(zone);
+    box.hidden = false;
+    box.innerHTML = `<div class="auto-stage-row"><button type="button" class="secondary small" data-auto-start="${zone.id}"${block ? " disabled" : ""}>${icon("calendar")}Start auto stage (Day 1)</button></div>` +
+      `<p class="field-note auto-stage-note">${escapeHtml(block || "Optional: the stage then moves on by itself, by the Days in Crop profiles, starting today at the stage picked above.")}</p>`;
+    return;
+  }
+  box.hidden = false;
+  const buttons = !canEdit ? "" : `<span class="auto-stage-actions">${s.valid
+      ? `<button type="button" class="secondary small" data-auto-pause="${zone.id}" data-pause="${s.paused ? "0" : "1"}">${icon(s.paused ? "refresh" : "pause")}${s.paused ? "Resume" : "Pause"}</button>`
+      : ""}<button type="button" class="secondary small" data-auto-end="${zone.id}">${icon("stop")}End</button></span>`;
+  box.innerHTML = `<div class="auto-stage-row${s.valid ? (s.paused ? " is-paused" : " is-on") : " is-stopped"}">` +
+    `<p class="auto-stage-line">${icon(s.valid && !s.paused ? "sprout" : "clock")}<span>${escapeHtml(autoStageText(zone))}</span></p>${buttons}</div>`;
+}
+
+// From the 1 s tick and when the columns change: a new day can move a stage on. The page that may edit zones writes the
+// new stage to the column (once per change), and every page redraws the card when the stage it shows is out of date.
+const autoStageWritten = {};   // zone id -> the stage key this page last wrote, so a slow echo isn't written twice
+let lastAutoStageCheck = 0;
+function syncAutoStages(force = false) {
+  if (!force && Date.now() - lastAutoStageCheck < 5000) return;
+  lastAutoStageCheck = Date.now();
+  let redraw = false;
+  activeZones.forEach(zone => {
+    renderAutoStage(zone);
+    const s = autoStageState(zone);
+    if (!s?.valid) return;
+    const shown = document.querySelector(`.zone-block[data-zone="${zone.id}"]`)?.dataset.stage;
+    if (shown !== undefined && shown !== s.stage.key) redraw = true;
+    if (s.stage.key === zone.defaultStage || !hasZoneEditAccess() || autoStageWritten[zone.id] === s.stage.key) return;
+    autoStageWritten[zone.id] = s.stage.key;
+    db.ref(`irrigation/config/zones/${zone.id}`).update({ stage: s.stage.key, updatedAt: firebase.database.ServerValue.TIMESTAMP })
+      .then(() => logActivity(`Column ${zone.id}: growth stage ${s.stage.name} (auto stage, day ${s.day})`))
+      .catch(() => { delete autoStageWritten[zone.id]; });
+  });
+  if (redraw) renderZonesUI();
 }
 
 // Kept separate from the mutable activeZones below so each zone's OWN original default survives a
@@ -199,7 +373,8 @@ let activeZones = DEFAULT_ZONES.map(z => ({ ...z }));
 let db = null;
 let auth = null;
 let liveData = {};
-let commandData = [];
+let commandData = [];       // the command rows the page shows and acts on (never a link ping, see isLinkPingRow())
+let commandRows = [];       // every row read, pings included: ESP1's answers to any of them prove it is connected
 let firebaseReady = false;
 let databaseListenersAttached = false;
 let databaseAccessDenied = false;   // the rules refused a listener, which also ended it
@@ -209,6 +384,7 @@ let firebaseLinkSeen = false;       // has this page connected yet? Until then, 
 let firebaseConnected = true;       // this browser's own link to Firebase, which says nothing about ESP1
 let lastKnownFresh = false;         // whether the page last drew ESP1 as reporting (see syncFreshness())
 let lastKnownDelayed = false;       // ...and whether it drew its reports as late (deviceDelayMs(), 18 Nov 2026)
+let lastKnownOnline = false;        // ...and whether it drew ESP1 as connected (esp1Online(), 19 Nov 2026)
 let firebaseDownSince = 0;          // when this browser lost Firebase (0 = connected), for nudgeFirebaseReconnect()
 let lastReconnectNudge = 0;
 let liveRef = null;
@@ -238,6 +414,8 @@ const RTC_YEAR_MAX = 2099;
 // The pump selector's TEST_PULSE targets and the side each one moves the Nano's servo to (pulseRowForTarget() in the
 // firmware's pure_math.h: servoL = row 20, servoR = row 21). Up here because commandDetailText() uses it too.
 const SERVO_TARGETS = { servoL: "TRANSFER", servoR: "BOOSTER" };
+
+/* ---- Helpers: text, numbers, ages, Firebase's clock, how current ESP1's report is ---------------------------------------- */
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>'"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
@@ -311,14 +489,6 @@ function numberFromInput(id) {
   return raw ? Number(raw) : NaN;
 }
 
-// ESP1 publishes signed current as + = discharging. Below half a rounding step there is no direction
-// worth claiming.
-function signedCurrentText(amps, signed) {
-  const text = numberText(amps, 2, "A");
-  if (!hasValue(signed) || Math.abs(Number(signed)) < 0.005) return text;
-  return `${text} ${Number(signed) > 0 ? "discharging" : "charging"}`;
-}
-
 // web v.3 publishes all zeros when the RTC's time cannot be trusted. Older firmware could publish
 // whatever a wedged I2C bus returned, with rtcOk still true (seen live: "2165-85-165 165:165").
 function deviceTimeText(value) {
@@ -366,45 +536,146 @@ function snapshotAgeText() {
 // meta.linkMode on web v.4 of 18 Nov 2026 e), so a firmware pace change needs no change here.
 function liveAgeText() {
   const base = snapshotAgeText();
-  if (!liveData.meta?.updatedAt || !deviceIsFresh()) return base;
+  if (!liveData.meta?.updatedAt) return base;
+  // Connected with an old report (19 Nov 2026): say when ESP1 last answered, which is what makes it online.
+  if (!deviceIsFresh()) return esp1Online() ? `${base} · ESP1 answered ${agoText(Math.max(0, serverNow() - esp1AnswerAt()))}` : base;
   return `${base} · ${linkPaceText()}`;
 }
 
 // "every 30 s", plus why it is slower while the rig works (18 Nov 2026 e, the owner: "during the operation or an upcoming
-// schedule, the system should focus on the operation than the firebase").
+// schedule, the system should focus on the operation than the firebase"), and whether it is the live pace a watching page
+// gets (meta.watched, ESP1 from 23 Nov 2026: see beatViewer()).
 function linkPaceText() {
   const every = Math.round(Number(liveData.meta?.refreshMs || 60000) / 1000);
   const pace = every >= 60 && every % 60 === 0 ? `every ${every / 60} min` : `every ${every} s`;
-  return liveData.meta?.linkMode === "busy" ? `${pace} while the rig works on a watering` : pace;
+  const live = liveData.meta?.watched === true ? ", live while the website is open" : "";
+  return liveData.meta?.linkMode === "busy" ? `${pace} while the system works on a watering${live}` : `${pace}${live}`;
 }
 
+// How long one sign of life from ESP1 counts: two report intervals and 15 s, at least 90 s.
+function esp1LinkWindowMs() {
+  const refreshMs = Number(liveData.meta?.refreshMs || 60000);
+  return Math.max(refreshMs * 2 + 15000, 90000);
+}
+
+// Whether ESP1's latest full REPORT is current. The numbers on the page are only as new as this.
 function deviceIsFresh() {
   const stamp = Number(liveData.meta?.updatedAt || 0);
-  const refreshMs = Number(liveData.meta?.refreshMs || 60000);
-  return Boolean(stamp) && serverNow() - stamp < Math.max(refreshMs * 2 + 15000, 90000);
+  return Boolean(stamp) && serverNow() - stamp < esp1LinkWindowMs();
 }
 
+/* ---- Is ESP1 connected? (19 Nov 2026) ------------------------------------------------------------------------------
+ * The owner, 19 Nov 2026: "decide ESP's offline if it wasn't connected to ESP. But if it's connected and has its old
+ * snapshot consider it as online." ESP1's full report (~5 KB) is the request most likely to fail on its weak Wi-Fi and
+ * tight memory, while it still reads the command queue every 3 s and answers each row with a ~100-byte status. So
+ * ESP1 counts as ONLINE when its report is current OR it has answered a command row within the same window; OFFLINE
+ * only when neither. Gates (every control, the stops, Manual/Test, Refresh) follow esp1Online(); the numbers on the
+ * page still say how old they are (deviceIsFresh()).
+ * A row's status other than "queued"/"withdrawn" is written only by ESP1's device account (the rules allow nothing
+ * else), and its updatedAt is Firebase's own clock, so an answer can't be faked by a browser. The page makes sure there
+ * is a recent answer to look at with a link ping (sendLinkPing()). */
+function esp1AnswerRow() {
+  let best = null;
+  commandRows.forEach(row => {
+    const at = Number(row.updatedAt || 0);
+    if (!at || row.status === "queued" || row.status === "withdrawn") return;
+    if (!best || at > Number(best.updatedAt)) best = row;
+  });
+  return best;
+}
+function esp1AnswerAt() { return Number(esp1AnswerRow()?.updatedAt || 0); }
+
+function esp1Online() {
+  if (deviceIsFresh()) return true;
+  const at = esp1AnswerAt();
+  return Boolean(at) && serverNow() - at < esp1LinkWindowMs();
+}
+
+// When ESP1 was last heard from at all: its report or its latest answer.
+function esp1HeardAt() {
+  return Math.max(Number(liveData.meta?.updatedAt || 0), esp1AnswerAt());
+}
+function esp1HeardText() {
+  const at = esp1HeardAt();
+  return at ? `last heard from ${agoText(Math.max(0, serverNow() - at))}` : "never heard from yet";
+}
+
+// Proof for the rules that ESP1 is reading the queue, sent with a stop while its report is old: the id of a row ESP1
+// answered within the last 3 minutes (the rules check the row itself). "" when there is none or the report is current.
+const ESP1_ANSWER_STATUSES = new Set(["received", "accepted", "rejected", "completed", "failed"]);   // as the rules list them
+
+// Whether ESP1 may still act on a command row, so a control should keep waiting on it (23 Nov 2026). "queued": yes,
+// whenever ESP1 next reads the queue (or until someone withdraws it). "received": ESP1 answers within seconds (core 1
+// checks the row at once and replies, or moves it on to "accepted"), so a row still "received" after
+// RECEIVED_ANSWER_MAX_MS lost its answer: ESP1 restarted in between. The live database had two such rows on 23 Nov 2026
+// (since September, and since 17 Nov). Before, nothing gave up on them: such a row kept "I checked the tank" switched
+// off until 25 newer commands pushed it out of view, and the pumps-and-valves and column switches on "Sending…" until
+// the page was reloaded.
+const RECEIVED_ANSWER_MAX_MS = 3 * 60 * 1000;
+function commandStillPending(row) {
+  if (row?.status === "queued") return true;
+  return row?.status === "received" && serverNow() - Number(row.updatedAt || row.requestedAt || 0) < RECEIVED_ANSWER_MAX_MS;
+}
+function esp1AnswerProof() {
+  if (deviceIsFresh()) return "";
+  let best = null;
+  commandRows.forEach(row => {
+    if (row.type && ESP1_ANSWER_STATUSES.has(row.status) && Number(row.updatedAt) > Number(best?.updatedAt || 0)) best = row;
+  });
+  return best && serverNow() - Number(best.updatedAt) < 170000 ? best.id : "";
+}
+
+// A link ping: RECOVER with the action "ping". On every ESP1 build so far it does nothing at all -- no LCD, no SD row,
+// no event, no report: firebasePollCommands() marks it "received" and firebaseCommandTick() refuses it ("no held
+// fault to recover from" / "action must be hold/release/irrigate/normal"). ESP1 Plan B (ESP1_link_rescue)
+// answers "completed" with "pong|<state>|<manual mode>|<largest memory block>|<uptime s>" instead.
+const LINK_PING_ACTION = "ping";
+function isLinkPingRow(row) {
+  // A row with no type at all is only ever an answer that landed after its row was deleted: never a command.
+  return !row?.type || (row.type === "RECOVER" && row.payload?.action === LINK_PING_ACTION);
+}
+
+// ESP1 Plan B's answer to a ping, parsed; null on every build before it (and on any row that isn't one).
+function parsePong(row) {
+  const parts = String(row?.detail || "").split("|");
+  if (parts[0] !== "pong" || !row?.updatedAt) return null;
+  return { at: Number(row.updatedAt), state: parts[1] || "", manual: parts[2] || "", block: Number(parts[3]) || 0, uptimeS: Number(parts[4]) || 0 };
+}
+// The newest Plan B answer that is newer than the report, so it says more about now than the report does.
+function newerPong() {
+  let best = null;
+  commandRows.forEach(row => {
+    if (!isLinkPingRow(row) || row.status !== "completed") return;
+    const pong = parsePong(row);
+    if (pong && (!best || pong.at > best.at)) best = pong;
+  });
+  return best && best.at > Number(liveData.meta?.updatedAt || 0) && serverNow() - best.at < esp1LinkWindowMs() ? best : null;
+}
+
+/* ---- Late reports, the stops' gate, firmware generations ----------------------------------------------------------------- */
+
 // How late ESP1's report is (18 Nov 2026): 0 while it is on time, else its age. ESP1 reports every meta.refreshMs (web v.4
-// of 18 Nov g: once a minute), so a report older than one more interval, and at least 5 s more, is late. Only while
-// deviceIsFresh(): past that the page says ESP1 has stopped.
+// of 18 Nov g: once a minute), so a report older than one more interval, and at least 30 s more, is late. Only while
+// deviceIsFresh(): past that the page says ESP1 has stopped. 30 s, not 5 s, since 23 Nov 2026: at the live pace (10 s) one
+// report lost on ESP1's weak Wi-Fi (a 12 s wait, then a retry) would otherwise flash "late" for nothing.
 function deviceDelayMs() {
   const stamp = Number(liveData.meta?.updatedAt || 0);
   if (!stamp || !deviceIsFresh()) return 0;
   const refreshMs = Number(liveData.meta?.refreshMs || 60000);
   const age = Math.max(0, serverNow() - stamp);
-  return age > refreshMs + Math.max(refreshMs, 5000) ? age : 0;
+  return age > refreshMs + Math.max(refreshMs, 30000) ? age : 0;
 }
 
 // The stops (2026-11-06, the owner's choice): Emergency stop, switching pumps and valves off, and Cancel forced run
 // are never queued while ESP1 isn't reading the queue. A stop waiting there fires whenever ESP1 next reads it, which
 // can be hours later and into a different situation, while the page looks as if the rig has been told. So while ESP1
-// isn't reporting, or this browser has lost Firebase, those buttons are off and say how else to stop the rig. The
-// rules refuse a stop once ESP1's last report is over 3 minutes old; deviceIsFresh() gives up within 2.25 minutes
-// (ESP1 reports at least once a minute), so the page always says so first.
+// isn't connected, or this browser has lost Firebase, those buttons are off and say how else to stop the rig. The
+// rules refuse a stop unless ESP1's last report, or its answer to the row named in payload.proof (19 Nov 2026), is
+// under 3 minutes old; esp1Online() gives up within 2.25 minutes, so the page always says so first.
 const STOP_ELSEWHERE = "Use the physical cutoff, MODE + BACK on the unit, or SMS STOP,ALL.";
 function stopOfflineReason() {
   if (!firebaseConnected) return `This browser is offline, so a stop can't be sent from here. ${STOP_ELSEWHERE}`;
-  if (!deviceIsFresh()) return `ESP1 isn't reporting, so a stop can't be sent from here. ${STOP_ELSEWHERE}`;
+  if (!esp1Online()) return `ESP1 isn't connected (${esp1HeardText()}), so a stop can't be sent from here. ${STOP_ELSEWHERE}`;
   return "";
 }
 
@@ -420,6 +691,8 @@ function v3Only(text) {
   return liveData.system && !isV3Firmware() ? "Not reported by this firmware" : text;
 }
 
+/* ---- Accounts and access levels (the rules enforce the same) ------------------------------------------------------------- */
+
 function currentUserIsSignedIn() {
   return Boolean(firebaseReady && auth?.currentUser);
 }
@@ -429,11 +702,25 @@ function currentUserIsSignedIn() {
  * firebase-rules.json. This constant and these two helpers are for UI purposes only (showing/
  * hiding the pending banner and the User Management tab, greying out buttons); the REAL
  * enforcement is the rules themselves, which check the identical literal UID server-side. */
-// The operator accounts, granted identically by firebase-rules.json's own matching literals. Client-side use is
-// UI-only (which tab/actions to show); the real enforcement is server-side, keyed on these same UIDs. Only the first
-// is ever shown on this page: the other is never listed, named or mentioned anywhere a person can see.
-const OPERATOR_UIDS = ["KaiqrwlOHeVdebbokPxZfcFLZiu2", "C8V39t4EDgUgjOt9GA6OeMukMsw2"];
+// The operator accounts. Since 25 Nov 2026 an operator can add another, or hand the role over, confirmed with a code sent
+// to their own email (User Management, delete-user-api/api/operator-code.js), so who is an operator comes from the
+// database's operators registry, by the SAME rule as firebase-rules.json and delete-user-api/lib/operators.js:
+//   - the backup operator: always (it can't be handed over; it is the way back in), and it is never listed, named or
+//     mentioned anywhere a person can see on this page;
+//   - the original operator: unless operators/<its uid> is false (it handed the role over);
+//   - anyone operators/<uid> names true.
+// Client-side use is UI-only (which tabs and actions to show); the rules enforce the same, server-side.
+const ORIGINAL_OPERATOR_UID = "KaiqrwlOHeVdebbokPxZfcFLZiu2";
 const BACKUP_OPERATOR_UID = "C8V39t4EDgUgjOt9GA6OeMukMsw2";
+// operators/<uid> as this page knows it: this account's own entry, plus the whole registry while it is an operator.
+let operatorRegistry = {};
+function isOperatorUid(uid) {
+  if (!uid) return false;
+  if (uid === BACKUP_OPERATOR_UID) return true;
+  const entry = operatorRegistry[uid];
+  if (entry === true) return true;
+  return uid === ORIGINAL_OPERATOR_UID && entry !== false;
+}
 // Same literal UID firebase-rules.json's ESP1-only branches use -- referenced here only for the
 // User Management defense-in-depth exclusion (renderUserManagement()), never for any gating logic.
 const ESP1_DEVICE_UID = "6hNg56ldAaSmpnodG1Xla0vn61O2";
@@ -446,7 +733,7 @@ let myAccountRef = null;
 let lastHandledKickToken = 0;
 
 function isOperator() {
-  return Boolean(auth?.currentUser && OPERATOR_UIDS.includes(auth.currentUser.uid));
+  return Boolean(auth?.currentUser && isOperatorUid(auth.currentUser.uid));
 }
 function isApprovedUser() {
   return isOperator() || myAccountStatus === "approved";
@@ -522,6 +809,8 @@ function syncZoneEditCapability() {
   lastZoneEditCapability = canEdit;
   renderZonesUI();
 }
+
+/* ---- Status chips, the connection line, toasts and status lines ---------------------------------------------------------- */
 
 function setDeviceStatus(id, text, tone = "off") {
   const element = document.getElementById(id);
@@ -622,10 +911,12 @@ const STATE_BUSY_TEXT = {
 };
 let forceArmedShown = false;    // the "Forced run armed" panel is up (see updateForceArmed())
 
+/* ---- Why a control is off right now: busy rig, forced run, hold-to-run --------------------------------------------------- */
+
 function rigBusyReason() {
   const d = liveData.diagnostics || {};
   const state = liveData.system?.state || "";
-  if (rigLocked()) return "the rig is locked";
+  if (rigLocked()) return "the system is locked";
   if (actuationsAreOff()) return "actuations are disabled (pumps and valves are switched off)";
   if (d.fault?.held) return "a fault is held";
   if (state === "EMERGENCY_STOP") return "the emergency stop is active";
@@ -660,7 +951,7 @@ function holdBlockReason(target) {
   const state = liveData.system?.state || "";
   if (["STARTUP_SYNC", "RECOVERY_STATE", "BOOT_STATE"].includes(state)) return STATE_BUSY_TEXT[state];
   const column = /^col([ABC])$/.exec(target || "")?.[1];
-  if (column && liveData.sensors?.zones?.[column]?.enabled === false) return `column ${column} is disabled on ESP1`;
+  if (column && liveData.sensors?.zones?.[column]?.enabled === false) return `zone ${column} is switched off`;
   return "";
 }
 
@@ -682,7 +973,7 @@ function actuationsAreOff() {
  * reading the same flag from the same snapshot, so the page switches those controls off and says why. Operators and
  * privileged accounts can lock and unlock. Automatic watering is not affected: the lock only gates controls. */
 const LOCK_EXEMPT = new Set(["EMERGENCY_STOP", "DISABLE_ACTUATIONS", "CANCEL_FORCE", "ACK_FAULT", "LCD_LOCK"]);
-const LOCKED_TITLE = "The rig is locked. Unlock it first: operators, and accounts with 1-hour access or Sub-operator, can.";
+const LOCKED_TITLE = "The system is locked. Unlock it first: operators, and accounts with 1-hour access or Sub-operator, can.";
 // A snapshot can carry state from a moment before its own stamp (see ZONE_CONFIRM_SETTLE_MS).
 const LOCK_SETTLE_MS = 3000;
 // ESP1 forces a report after LCD_LOCK, so the switch stops saying "Locking…" well before this.
@@ -729,7 +1020,7 @@ function lockSourceText() {
   if (row?.payload?.action === "lock" && lockSeenOpenAt <= at + LOCK_SETTLE_MS) {
     return `Locked from this website${row.byName ? ` by ${row.byName}` : ""} ${lockTimeText(at)}.`;
   }
-  return "Locked at the rig, from its Settings menu (Lock Screen).";
+  return "Locked at the system, from its Settings menu (Lock Screen).";
 }
 
 function renderRigLock() {
@@ -739,19 +1030,37 @@ function renderRigLock() {
   if (known && !locked && stamp > lockSeenOpenAt) lockSeenOpenAt = stamp;
   const waiting = lockWaitingText();
   const privileged = canAccessPrivilegedTabs();
-  const block = !privileged ? "Only operators, and accounts with 1-hour access or Sub-operator, can lock or unlock the rig."
+  const block = !privileged ? "Only operators, and accounts with 1-hour access or Sub-operator, can lock or unlock the system."
     : !known ? "ESP1 hasn't reported its lock yet."
     : waiting ? "Waiting for ESP1's report."
     : !firebaseConnected ? "This browser has lost its connection to Firebase."
-    : !deviceIsFresh() ? "ESP1 isn't reporting, so it can't lock or unlock right now."
+    : !deviceIsFresh() ? (esp1Online()
+      ? "ESP1 is connected, but the lock needs its current state, and its full report hasn't come through yet."
+      : "ESP1 isn't connected, so it can't lock or unlock right now.")
     : "";
   const word = waiting || (!known ? "Unknown" : locked ? "Locked" : "Unlocked");
+  // Why it can't be changed, said under the switches as text that stays (26 Nov 2026, the owner: "The system lock and
+  // emergency stop hovers. Can you make it stay? especially when the ESP isn't connected"): a phone never shows a tooltip.
+  const reason = !privileged ? "Operators and Sub-operators can change it."
+    : !known ? "ESP1 hasn't reported its lock yet."
+    : waiting ? ""                                   // the state word already says it is waiting
+    : !firebaseConnected ? "Can't lock or unlock now: this browser is offline."
+    : !deviceIsFresh() ? (esp1Online() ? "Can't lock or unlock now: waiting for ESP1's full report."
+      : "Can't lock or unlock now: ESP1 isn't connected.")
+    : "";
   ["lockSwitch", "sysLockSwitch"].forEach(id => {
     const toggle = document.getElementById(id);
     if (!toggle) return;
     toggle.setAttribute("aria-checked", String(known && locked));
     toggle.disabled = Boolean(block);
-    toggle.title = block;
+    toggle.title = "";
+  });
+  ["lockBarNote", "sysLockNote"].forEach(id => {
+    const note = document.getElementById(id);
+    if (!note) return;
+    if (note.textContent !== reason) note.textContent = reason;
+    note.hidden = !reason;
+    note.dataset.tone = privileged && reason ? "warn" : "info";
   });
   setText("lockState", word);
   setText("sysLockStatus", known ? word : "Unavailable");
@@ -774,8 +1083,8 @@ function toggleRigLock() {
   if (!canAccessPrivilegedTabs() || !lockKnown() || lockSentKey) return;
   const lock = !rigLocked();
   const question = lock
-    ? "Lock the rig? Controls on this website switch off for everyone, and the buttons on the rig's screen lock too. Automatic watering carries on, and Emergency stop still works. At the rig, UP and DOWN held together unlock it."
-    : "Unlock the rig? Controls on this website and the buttons on the rig's screen work again.";
+    ? "Lock the system? Controls on this website switch off for everyone, and the buttons on the system's screen lock too. Automatic watering carries on, and Emergency stop still works. At the system, UP and DOWN held together unlock it."
+    : "Unlock the system? Controls on this website and the buttons on the system's screen work again.";
   if (!confirm(question)) return;
   const name = myDisplayName();
   sendFromPanel(resultLine("sysLockResult"), "LCD_LOCK", { action: lock ? "lock" : "unlock" }, { operatorOnly: true, byName: name || undefined })
@@ -799,12 +1108,18 @@ function renderActuationSwitch() {
   const off = actuationsAreOff();
   const row = actSentKey && commandData.find(c => c.id === actSentKey);
   // The row shows up here the moment it is written, so one missing for longer has been removed: stop waiting.
-  const waiting = Boolean(actSentKey) && (row ? row.status === "queued" || row.status === "received" : Date.now() - actSentAt < 10000);
+  const waiting = Boolean(actSentKey) && (row ? commandStillPending(row) : Date.now() - actSentAt < 10000);
   if (actSentKey && !waiting) actSentKey = null;
   setText("actState", waiting ? "Sending…" : !known ? "--" : off ? "Off" : "On");
+  // The owner's words (19 Nov 2026): "The schedule, forced runs and tests can run", without the "On:".
   setText("actStateText", !known ? "Waiting for ESP1's report."
-    : off ? "Off: nothing runs until someone switches it back on."
-    : "On: the schedule, forced runs and tests can run.");
+    : off ? "Nothing runs until someone switches it back on."
+    : "The schedule, forced runs and tests can run.");
+  // Simple mode's picture of the same state (#sActCard): the CSS draws and animates each state.
+  const card = document.getElementById("sActCard");
+  const pictured = waiting ? "sending" : !known ? "unknown" : off ? "off" : "on";
+  if (card && card.dataset.state !== pictured) card.dataset.state = pictured;
+  setText("sActBadge", { on: "On", off: "Off", sending: "Sending…", unknown: "Waiting" }[pictured]);
   if (!toggle) return;
   toggle.setAttribute("aria-checked", String(known && !off));
   const signedIn = currentUserIsSignedIn();
@@ -848,16 +1163,20 @@ function syncControlAvailability() {
   const notApprovedTitle = !isApprovedUser() ? "Your account is awaiting operator approval before it can use this control." : NO_CONTROL_TITLE;
   // The rig lock: the rules refuse everything but the stops while it is on, so those controls are off too.
   const locked = rigLocked();
-  const normalAllowed = signedIn && control && deviceIsFresh() && firebaseConnected && !locked;
+  // ESP1 connected (19 Nov 2026): a current report, or an answer from it within the same window. ESP1 checks every
+  // request itself and refuses one it can't run, so an old report doesn't need to keep the controls off.
+  const online = esp1Online();
+  const normalAllowed = signedIn && control && online && firebaseConnected && !locked;
   const normalTitle = (signedIn && !control) ? notApprovedTitle : locked ? LOCKED_TITLE
-    : "Sign in and wait for a fresh ESP1 snapshot before using this control.";
+    : !signedIn ? "Sign in before using this control."
+    : `ESP1 isn't connected (${esp1HeardText()}). This control comes back as soon as ESP1 answers again.`;
   renderRigLock();
   renderActuationSwitch();
   // Every actuating control needs a fresh snapshot: ESP1 will refuse anything that arrives while it
   // is not idle, and without live data the page cannot tell "idle" from "device offline".
   // The pulse and the ESP2 sweep both reach the rig, so they belong with the other actuating
   // controls rather than looking alive and then failing inside queueCommand().
-  ["transferPumpBtn", "boosterPumpBtn", "mixerBtn", "pulseBtn", "mtSweepBtn", "sweepBtn", "exSaveBtn", "sysClockSendBtn", "sysThreshSendBtn"].forEach(id => {
+  ["transferPumpBtn", "boosterPumpBtn", "mixerBtn", "pulseBtn", "sweepBtn", "exSaveBtn", "sysClockSendBtn", "sysThreshSendBtn"].forEach(id => {
     const button = document.getElementById(id);
     if (!button) return;
     button.disabled = !normalAllowed;
@@ -869,8 +1188,9 @@ function syncControlAvailability() {
   // the Manual/Test hold itself does in renderManualHold().
   // A button ESP1 would ignore is off as well, with the reason beside the buttons (see holdBlockReason()) --
   // but never the one being held: a disabled button doesn't receive its own release.
-  const holdAllowed = normalAllowed || (locked && signedIn && control && deviceIsFresh() && firebaseConnected);
-  const holdTitle = (signedIn && !control) ? notApprovedTitle : "Sign in and wait for a fresh ESP1 snapshot before using a hold-to-run test.";
+  const holdAllowed = normalAllowed || (locked && signedIn && control && online && firebaseConnected);
+  const holdTitle = (signedIn && !control) ? notApprovedTitle : !signedIn ? "Sign in before using a hold-to-run test."
+    : `ESP1 isn't connected (${esp1HeardText()}), so a hold-to-run test can't reach it.`;
   // While locked, holdBlockReason() says so ("the rig is locked"), so the note below explains the buttons being off.
   document.querySelectorAll(".hold-btn").forEach(button => {
     const reason = holdAllowed ? holdBlockReason(button.dataset.holdTarget) : "";
@@ -883,9 +1203,9 @@ function syncControlAvailability() {
     const offColumns = normalAllowed && !general ? ["A", "B", "C"].filter(id => liveData.sensors?.zones?.[id]?.enabled === false) : [];
     // A column that is simply switched off (C, on this rig) is a standing fact, not a problem, so it reads as a
     // plain note rather than an error.
-    holdNote.textContent = general ? `ESP1 won't start a hold right now: ${general}.${general === "the rig is locked" ? " Unlock it first." : ""}`
-      : offColumns.length > 1 ? `ESP1 has columns ${offColumns.join(" and ")} disabled, so their hold buttons are off.`
-      : offColumns.length ? `ESP1 has column ${offColumns[0]} disabled, so its hold button is off.`
+    holdNote.textContent = general ? `The hold buttons are off right now: ${general}.${general === "the system is locked" ? " Unlock it first." : ""}`
+      : offColumns.length > 1 ? `Zones ${offColumns.join(" and ")} are switched off, so their buttons are off.`
+      : offColumns.length ? `Zone ${offColumns[0]} is switched off, so its button is off.`
       : "";
     holdNote.className = general ? "control-result error" : "field-note";
     holdNote.hidden = !holdNote.textContent;
@@ -895,8 +1215,9 @@ function syncControlAvailability() {
   const fd = liveData.diagnostics || {};
   if (!normalAllowed || actuationsAreOff() || fd.fault?.held || liveData.system?.state === "EMERGENCY_STOP") mtHoldStop(true);
 
-  // Zone profiles: each column's ON/OFF switch and Save to rig reach the rig, so they share the same gate.
-  activeZones.forEach(zone => { renderZonePower(zone.id); syncZoneSaveButton(zone.id); });
+  // Zone profiles: each column's ON/OFF switch and Save to rig reach the rig, so they share the same gate. Their waiting
+  // changes (25 Nov 2026) are re-checked here too: this runs when ESP1 goes quiet or comes back, not only on a report.
+  activeZones.forEach(zone => { renderZonePower(zone.id); syncZoneSaveButton(zone.id); renderZonePending(zone.id); });
 
   const forceButton = document.querySelector("#forceRunForm button[type=submit]");
   if (forceButton) {
@@ -908,7 +1229,7 @@ function syncControlAvailability() {
     const reason = holdAllowed ? forceRunBlockReason() : "";
     forceButton.disabled = !holdAllowed || Boolean(reason);
     forceButton.title = !holdAllowed
-      ? ((signedIn && !control) ? notApprovedTitle : "Sign in and wait for a fresh ESP1 snapshot before forcing a run.")
+      ? ((signedIn && !control) ? notApprovedTitle : !signedIn ? "Sign in before forcing a run." : `ESP1 isn't connected (${esp1HeardText()}).`)
       : reason ? `ESP1 would refuse a forced run right now: ${reason}.` : "";
     const note = document.getElementById("forceRunBlocked");
     if (note) {
@@ -924,7 +1245,8 @@ function syncControlAvailability() {
   const stopBlocked = stopOfflineReason();
   document.querySelectorAll(".estop-btn").forEach(emergency => {
     emergency.disabled = !signedIn || !control || Boolean(stopBlocked);
-    emergency.title = !signedIn ? "Sign in before sending an emergency-stop request." : !control ? notApprovedTitle : stopBlocked;
+    // While ESP1 can't be reached the reason is written beside both copies (the notes below), so no hover-only tooltip.
+    emergency.title = !signedIn ? "Sign in before sending an emergency-stop request." : !control ? notApprovedTitle : "";
   });
   const estopBar = document.getElementById("estopBar");
   if (estopBar) estopBar.hidden = !signedIn || !control;
@@ -933,16 +1255,17 @@ function syncControlAvailability() {
     estopNote.hidden = !signedIn || !control || !stopBlocked;
     if (stopBlocked) estopNote.textContent = stopBlocked;
   }
-  // The bar is on every tab, so it carries a short form of the same note.
+  // The bar is on every tab, so it carries a short form of the same note, under the button, for as long as it applies.
   const barNote = document.getElementById("estopBarNote");
   if (barNote) {
     barNote.hidden = !signedIn || !control || !stopBlocked;
-    barNote.textContent = !firebaseConnected ? "Offline: stop it at the unit (MODE + BACK) or by SMS STOP,ALL."
-      : "ESP1 isn't reporting: stop it at the unit (MODE + BACK) or by SMS STOP,ALL.";
+    const text = !firebaseConnected ? "Off: this browser is offline. Stop it at the system (MODE + BACK) or by SMS STOP,ALL."
+      : "Off: ESP1 isn't connected. Stop it at the system (MODE + BACK) or by SMS STOP,ALL.";
+    if (barNote.textContent !== text) barNote.textContent = text;
   }
-  // This page can't see why ESP1 stopped reporting, but the LCD can, so say where to look.
+  // This page can't see why ESP1 stopped answering, but the LCD can, so say where to look.
   const offlineHelp = document.getElementById("esp1OfflineHelp");
-  if (offlineHelp) offlineHelp.hidden = !signedIn || !control || deviceIsFresh();
+  if (offlineHelp) offlineHelp.hidden = !signedIn || !control || online;
 
   // Recovery + reboot: signed-in AND Control, deliberately NOT freshness-gated. A stale snapshot is often
   // exactly why you are reaching for these. None of them is a stop, so the rig lock switches them off. The
@@ -1010,6 +1333,9 @@ function syncControlAvailability() {
 }
 
 function initializeFirebase() {
+  // A copy opened on the old GitHub Pages address is already on its way to the website's own address (the script at the
+  // top of index.html, 26 Nov 2026): it must not sign anyone in or write anything first.
+  if (window.FORWARDING_TO_SITE) return;
   const config = window.FIREBASE_CONFIG;
   if (!config || !config.databaseURL || config.apiKey === "PASTE_YOUR_API_KEY") {
     setConnection(false, "Firebase not configured");
@@ -1052,6 +1378,9 @@ function initializeFirebase() {
         wasHeldOrStopped = false;
         liveData = {};
         commandData = [];
+        // 23 Nov 2026 (bug hunt 2): the rows behind esp1Online() and the pings go too. Kept, the next account to sign in
+        // here could see "ESP1 connected" and working controls from the last account's rows until its own arrived.
+        commandRows = [];
         sentCommands.clear();
         renderZonesUI();
         renderCropLibrary();
@@ -1120,11 +1449,12 @@ function attachDatabaseListeners() {
     liveData = snapshot.val() || {};
     lastKnownFresh = deviceIsFresh();
     lastKnownDelayed = deviceDelayMs() > 0;
+    lastKnownOnline = esp1Online();
     updateDashboard();
     setText("liveAge", liveAgeText());
     syncConnection();
     syncControlAvailability();
-    if (refreshAskedAt && Number(liveData.meta?.updatedAt || 0) > refreshBaseStamp) finishRefresh(true);
+    syncRefreshProgress();
   }, error => {
     if (error.code === "PERMISSION_DENIED") {
       // Live data needs an approved account. The denial also ends this listener, so
@@ -1138,12 +1468,19 @@ function attachDatabaseListeners() {
 
   commandsRef.on("value", snapshot => {
     const raw = snapshot.val() || {};
-    commandData = Object.entries(raw).map(([id, command]) => ({ id, ...command }));
+    commandRows = Object.entries(raw).map(([id, command]) => ({ id, ...command }));
+    // Link pings stay out of everything that shows or acts on commands; they only say whether ESP1 is connected.
+    commandData = commandRows.filter(row => !isLinkPingRow(row));
+    syncLinkPings();              // tidy answered pings away, and give up on one ESP1 never read
+    syncRefreshProgress();        // ESP1's answer to a Refresh
+    syncFreshness();              // an answer can bring ESP1 back online without a report
+    renderManualHold();           // ...and a Plan B answer carries the manual-mode state (newerPong())
     renderCommandHistory();
     announceCommandReplies();     // whichever tab is open, say what ESP1 answered
     renderPulseResult();          // the pulse verdict rides on its command status detail
     renderColumnCommandResults(); // each zone's own SET_COLUMN outcome, inline under its own button
     renderPanelCommandResults();  // the same, for the Controls, Manual/Test and System panels
+    renderAcWaits();              // an AC pump start picked up or answered (25 Nov 2026)
     updateForceArmed();           // a FORCE_RUN row turning "accepted" is the first sign it is armed
     renderUpNext();               // ...and Up next lists it, and a completed SET_COLUMN or SET_THRESH changes the times
     syncControlAvailability();    // a reply can settle the lock switch or the pumps-and-valves switch before a report does
@@ -1173,7 +1510,9 @@ function attachDatabaseListeners() {
       // saveColumnSettings()/renderZonesUI()) -- lives under the same dashboard-only config/zones
       // node as crop/stage, so no new Firebase rule or listener was needed; this one already
       // watches the whole subtree.
-      return { id: def.id, name: zone.name || def.name, defaultCrop: crop, defaultStage: stage, savedSettings: zone.savedSettings || {} };
+      // autoStage (19 Nov 2026): the column's auto stage, if one is on (see autoStageState()).
+      return { id: def.id, name: zone.name || def.name, defaultCrop: crop, defaultStage: stage, savedSettings: zone.savedSettings || {},
+        autoStage: zone.autoStage && typeof zone.autoStage === "object" ? zone.autoStage : null };
     });
     renderZonesUI();
     renderCropLibrary();          // "Used by column A" follows the columns' choices
@@ -1187,7 +1526,78 @@ function attachDatabaseListeners() {
     renderCropLibrary();
     updateDashboard();
   }, error => console.warn("Could not read the crop profiles", error));
+
+  // The website's title (19 Nov 2026): the operators' choice, for everyone who can read the config.
+  siteRef = db.ref("irrigation/config/site");
+  siteRef.on("value", snapshot => {
+    siteConfig = snapshot.val() || {};
+    applySiteTitle();
+  }, error => console.warn("Could not read the website title", error));
 }
+
+/* ---- Website title (19 Nov 2026, the owner) ------------------------------------------------------------------------
+ * "On System tab, only the main operator and backdoor can access/see this: I can change the title name of the
+ * Pinamungahan Automated Farm / Smart Irrigation System on top left." irrigation/config/site = {name, sub, updatedAt,
+ * updatedBy}; read by every account that reads the config, written only by the two operator accounts (the rules agree).
+ * No record = the original words. */
+const SITE_DEFAULT = { name: "Pinamungahan Automated Farm", sub: "Smart Irrigation System" };
+const SITE_TEXT_MAX = 60;
+let siteRef = null;
+let siteConfig = {};
+
+function siteTitle() {
+  const name = typeof siteConfig.name === "string" && siteConfig.name.trim() ? siteConfig.name.trim() : SITE_DEFAULT.name;
+  const sub = typeof siteConfig.sub === "string" ? siteConfig.sub.trim() : SITE_DEFAULT.sub;
+  return { name, sub };
+}
+
+function applySiteTitle() {
+  const { name, sub } = siteTitle();
+  setText("siteName", name);
+  setText("siteSub", sub);
+  const subLine = document.getElementById("siteSub");
+  if (subLine) subLine.hidden = !sub;
+  // The editor follows the saved title unless someone is typing in it.
+  const nameInput = document.getElementById("siteNameInput");
+  const subInput = document.getElementById("siteSubInput");
+  const typing = [nameInput, subInput].includes(document.activeElement);
+  if (nameInput && subInput && !typing) { nameInput.value = name; subInput.value = sub; }
+  previewSiteTitle();
+}
+
+function previewSiteTitle() {
+  const name = (document.getElementById("siteNameInput")?.value || "").trim();
+  const sub = (document.getElementById("siteSubInput")?.value || "").trim();
+  setText("sitePreviewName", name || SITE_DEFAULT.name);
+  setText("sitePreviewSub", sub);
+}
+
+function saveSiteTitle() {
+  const show = resultLine("siteResult");
+  if (!isOperator()) { show("Only the operator and the backup operator can change the title.", true); return; }
+  const name = (document.getElementById("siteNameInput")?.value || "").trim();
+  const sub = (document.getElementById("siteSubInput")?.value || "").trim();
+  if (!name) { show("The name can't be empty.", true); return; }
+  if (name.length > SITE_TEXT_MAX || sub.length > SITE_TEXT_MAX) { show(`At most ${SITE_TEXT_MAX} characters each.`, true); return; }
+  db.ref("irrigation/config/site").set({ name, sub, updatedAt: firebase.database.ServerValue.TIMESTAMP, updatedBy: myDisplayName() || "Operator" })
+    .then(() => { show(`Saved. Everyone sees "${name}" now.`); logActivity(`Website title: ${name}${sub ? ` / ${sub}` : ""}`); })
+    .catch(error => show(error.code === "PERMISSION_DENIED" ? "Not saved: only the operator and the backup operator may change it." : `Not saved: ${error.message}`, true));
+}
+
+function resetSiteTitle() {
+  const show = resultLine("siteResult");
+  if (!isOperator()) return;
+  if (!confirm(`Put the original title back (${SITE_DEFAULT.name} / ${SITE_DEFAULT.sub})?`)) return;
+  db.ref("irrigation/config/site").remove()
+    .then(() => { show("The original title is back."); logActivity("Website title: back to the original"); })
+    .catch(error => show(`Not changed: ${error.message}`, true));
+}
+
+document.getElementById("siteSaveBtn")?.addEventListener("click", saveSiteTitle);
+document.getElementById("siteResetBtn")?.addEventListener("click", resetSiteTitle);
+["siteNameInput", "siteSubInput"].forEach(id => document.getElementById(id)?.addEventListener("input", previewSiteTitle));
+
+/* ---- The connection line, and redrawing when ESP1 goes quiet ------------------------------------------------------------- */
 
 // The top bar and sidebar. Called from a snapshot, from the 1 s tick when ESP1 goes quiet, and when this
 // browser's own connection changes.
@@ -1197,7 +1607,9 @@ function syncConnection() {
   const fresh = deviceIsFresh();
   // No running age here: the top bar's own line (liveAge) already counts the seconds.
   if (fresh && deviceDelayMs()) { setConnection("delayed", "Connected, but ESP1's reports are late"); return; }
-  setConnection(fresh, fresh ? "Live system connected" : "Waiting for a current ESP1 snapshot");
+  // Online with an old report (19 Nov 2026): ESP1 answers, but its full report hasn't come through.
+  if (!fresh && esp1Online()) { setConnection("delayed", "ESP1 connected · its full report is late"); return; }
+  setConnection(fresh, fresh ? "Live system connected" : liveData.meta?.updatedAt ? "ESP1 isn't connected" : "Waiting for ESP1's first report");
 }
 
 // A rig that stops reporting sends nothing to react to, so nothing else would redraw the page: the top bar
@@ -1206,11 +1618,13 @@ function syncConnection() {
 function syncFreshness() {
   const fresh = deviceIsFresh();
   const delayed = deviceDelayMs() > 0;
-  if (fresh === lastKnownFresh && delayed === lastKnownDelayed) return;
-  const freshChanged = fresh !== lastKnownFresh;
+  const online = esp1Online();
+  if (fresh === lastKnownFresh && delayed === lastKnownDelayed && online === lastKnownOnline) return;
+  const redraw = fresh !== lastKnownFresh || online !== lastKnownOnline;
   lastKnownFresh = fresh;
   lastKnownDelayed = delayed;
-  if (freshChanged) updateDashboard();   // late but current: the numbers stand, only the connection line changes
+  lastKnownOnline = online;
+  if (redraw) updateDashboard();   // late but current: the numbers stand, only the connection line changes
   syncConnection();
 }
 
@@ -1221,6 +1635,7 @@ function detachDatabaseListeners() {
   if (commandsRef) commandsRef.off();
   if (zonesRef) zonesRef.off();
   if (cropsRef) cropsRef.off();
+  if (siteRef) { siteRef.off(); siteRef = null; }
   if (logsRef) { logsRef.off(); logsRef = null; }
   logsIndex = {}; logsDenied = false;
   serverOffsetRef = null;
@@ -1236,6 +1651,8 @@ function detachDatabaseListeners() {
   cropDraft = null;
   databaseListenersAttached = false;
 }
+
+/* ---- Sign-in screens and this account's own record ----------------------------------------------------------------------- */
 
 function showAuthForm(which) {
   const login = document.getElementById("loginForm");
@@ -1267,6 +1684,7 @@ function syncLiveDataAccess() {
   wasHeldOrStopped = false;      // the data is going away, the fault isn't: don't announce it as cleared
   liveData = {};
   commandData = [];
+  commandRows = [];              // and the rows esp1Online() reads (23 Nov 2026, as at sign-out)
   activeZones = DEFAULT_ZONES.map(zone => ({ ...zone }));
   clearZoneDrafts();
   renderZonesUI();
@@ -1342,6 +1760,7 @@ function attachUserStatusListener(uid) {
     refreshOperatorUI();
   });
   attachMyRequestsListener(uid);
+  attachOperatorRegistry(uid);   // a role added or handed over (25 Nov 2026) shows at once
 }
 function detachUserStatusListener() {
   if (myAccountRef) myAccountRef.off();
@@ -1351,6 +1770,7 @@ function detachUserStatusListener() {
   myControlAccess = false;
   myZoneEditAccess = false;
   detachMyRequestsListener();
+  detachOperatorRegistry();
 }
 
 const ACCOUNT_STATUS_TEXT = {
@@ -1434,9 +1854,9 @@ const REQUEST_WORDS = {
   control:    { ask: "Request control",               asked: "control access",                  what: "control access",                     log: "Asked for control" }
 };
 const WAITING_TEXT = {
-  pending: ["Waiting for approval", "Your account is created. An operator has to approve it before you can see the rig. Ask for approval below, and this page opens by itself once you are approved."],
+  pending: ["Waiting for approval", "Your account is created. An operator has to approve it before you can see the system. Ask for approval below, and this page opens by itself once you are approved."],
   rejected: ["Not approved", "An operator looked at this account and didn't approve it. You can ask again below."],
-  restricted: ["Restricted", "An operator has restricted this account, so the rig can't be seen from it for now. You can ask to be unrestricted below."]
+  restricted: ["Restricted", "An operator has restricted this account, so the system can't be seen from it for now. You can ask to be unrestricted below."]
 };
 let myRequestsRef = null;
 let myRequests = {};
@@ -1554,11 +1974,15 @@ function releaseHoldsThenSignOut() {
  * convenience -- the actual boundary is /users' ".read" rule, which only the operator UID passes,
  * so this listener is only ever attached in the first place when isOperator() is true. */
 let usersRef = null;
+/* ---- Which tabs and panels this account sees ----------------------------------------------------------------------------- */
+
 function refreshOperatorUI() {
   const tab = document.getElementById("usersTab");
   const op = isOperator();
   if (tab) tab.hidden = !op;
   if (op) attachUserManagementListener(); else detachUserManagementListener();
+  syncAllOperatorsListener();   // the operator registry (25 Nov 2026), for operators only
+  renderOperatorPanel();
   if (!op && document.querySelector('.tab[data-view="users"]')?.classList.contains("active")) {
     document.querySelector('.tab[data-view="dashboard"]')?.click();
   }
@@ -1579,6 +2003,9 @@ function refreshOperatorUI() {
   if (acVoltPanel) acVoltPanel.hidden = !canSetAcVoltage();
   const acAmpPanel = document.getElementById("sysAcAmpPanel");
   if (acAmpPanel) acAmpPanel.hidden = !canSetAcVoltage();
+  // The website title (19 Nov 2026): the operator and the backup operator only, not Sub-operators or 1-hour access.
+  const sitePanel = document.getElementById("sysSitePanel");
+  if (sitePanel) sitePanel.hidden = !op;
   if (!privileged && document.querySelector('.tab[data-view="system"]')?.classList.contains("active")) {
     document.querySelector('.tab[data-view="dashboard"]')?.click();
   }
@@ -1587,12 +2014,12 @@ function refreshOperatorUI() {
   if (!privileged && document.querySelector('.tab[data-view="manualtest"]')?.classList.contains("active")) {
     document.querySelector('.tab[data-view="dashboard"]')?.click();
   }
-  // Diagnostics comes with Control (2026-11-05). The Controls tab stays for every approved account: without Control
-  // it holds only the request for it.
-  const control = hasControlAccess();
+  // Diagnostics (25 Nov 2026, the owner: "available only for operators, backdoor, 1hr and sub operators"): the same
+  // tier as Manual/Test and System. Until then it came with Control (2026-11-05). The Controls tab stays for every
+  // approved account: without Control it holds only the request for it.
   const diagnosticsTab = document.getElementById("diagnosticsTab");
-  if (diagnosticsTab) diagnosticsTab.hidden = !control;
-  if (!control && document.querySelector('.tab[data-view="diagnostics"]')?.classList.contains("active")) {
+  if (diagnosticsTab) diagnosticsTab.hidden = !privileged;
+  if (!privileged && document.querySelector('.tab[data-view="diagnostics"]')?.classList.contains("active")) {
     document.querySelector('.tab[data-view="dashboard"]')?.click();
   }
   // Changing crop profiles is for the same tier: redraw the list (and drop a half-made edit) only when that flips,
@@ -1612,6 +2039,8 @@ function syncHelpAudience() {
   filterHelp(document.getElementById("helpSearch")?.value || "");
 }
 let lastKnownUsers = {};
+/* ---- User Management: listeners and presence ----------------------------------------------------------------------------- */
+
 function attachUserManagementListener() {
   if (usersRef) return;
   usersRef = db.ref("users");
@@ -1714,7 +2143,7 @@ function detachRequestsWatch() {
 function waitingRequests() {
   const list = [];
   Object.entries(requestsData).forEach(([uid, kinds]) => {
-    if (OPERATOR_UIDS.includes(uid)) return;
+    if (isOperatorUid(uid)) return;
     Object.entries(kinds || {}).forEach(([kind, request]) => {
       if (request?.state === "waiting" && REQUEST_WORDS[kind]) list.push({ uid, kind, at: Number(request.at) || 0 });
     });
@@ -1784,7 +2213,7 @@ function requestsSectionHtml() {
 // Accepting gives the access (or the status) and clears the request in one write; declining keeps it, marked, so the
 // account sees the answer and can ask again.
 function answerAccessRequest(uid, kind, accept) {
-  if (!isOperator() || OPERATOR_UIDS.includes(uid) || !REQUEST_WORDS[kind]) return Promise.resolve();
+  if (!isOperator() || isOperatorUid(uid) || !REQUEST_WORDS[kind]) return Promise.resolve();
   const name = requesterName(uid);
   const updates = {};
   if (accept) {
@@ -1912,16 +2341,40 @@ const USER_ACTION_LABEL = {
   granttemp: "Give 1-hour access", revoketemp: "End 1-hour access",
   grantsubop: "Make Sub-operator", withholdsubop: "Remove Sub-operator"
 };
+// Which Help entry each action's (i) opens.
+const USER_ACTION_HELP = action => /zones$|control$/.test(action) ? "help-access"
+  : /temp$|subop$/.test(action) ? "help-grants"
+  : action === "approve" || action === "reject" ? "help-approve"
+  : "help-account-actions";
+// The actions under each account, in labelled groups and this order (25 Nov 2026, the owner: "properly arrange").
+const USER_ACTION_GROUPS = [
+  ["Decide", ["approve", "reject", "unrestrict", "unblock"]],
+  ["Access", ["givezones", "takezones", "givecontrol", "takecontrol"]],
+  ["Extra access", ["granttemp", "revoketemp", "grantsubop", "withholdsubop"]],
+  ["Account", ["kick", "restrict", "block", "delete"]]
+];
+// Every action has its (i) (25 Nov 2026, the owner: "add a small i on restrict, block and delete"): what it does, and how
+// it is undone. Short words; the Help entries say more.
 const USER_ACTION_INFO = {
+  approve: ["Approve", "Lets this account sign in and look at the Dashboard, Zone profiles and Help. Give it zone editing or control separately."],
+  reject: ["Reject", "Says no to this account. It sees only a page where it can ask again, and you can still approve it later."],
   givezones: ["Zone editing", "Lets this account change the column cards on Zone profiles: settings, watering times, targets, on or off, crop and name. It lasts until you take it back."],
   takezones: ["Zone editing", "Ends this account's zone editing now. It can still see everything, and can ask again."],
-  givecontrol: ["Control", "Lets this account use the Controls tab (Emergency stop, pumps and valves, forced runs, restarts) and see Diagnostics. It lasts until you take it back."],
-  takecontrol: ["Control", "Ends this account's control access now. It can still see the Live dashboard and Zone profiles, and can ask again."],
-  granttemp: ["1-hour access", "Opens Manual/Test, System (the AC voltage and current limits included) and the rig lock to this account for exactly 1 hour, then it ends by itself. Use it for a one-off job."],
+  givecontrol: ["Control", "Lets this account use the Controls tab: Emergency stop, pumps and valves, forced runs and restarts. It lasts until you take it back."],
+  takecontrol: ["Control", "Ends this account's control access now. It can still see the Dashboard and Zone profiles, and can ask again."],
+  granttemp: ["1-hour access", "Opens Manual/Test, System (the AC voltage and current limits included), Diagnostics and the system lock to this account for exactly 1 hour, then it ends by itself. Use it for a one-off job."],
   revoketemp: ["1-hour access", "Ends this account's 1-hour access now, instead of waiting for its hour to run out."],
   grantsubop: ["Sub-operator", "The same access as 1-hour access, with no end: it lasts until an operator removes it. Use it for someone who needs it all the time."],
-  withholdsubop: ["Sub-operator", "Ends this account's Sub-operator access now. Nothing else ever ends it."]
+  withholdsubop: ["Sub-operator", "Ends this account's Sub-operator access now. Nothing else ever ends it."],
+  kick: ["Sign them out", "Signs this account out on every device right now. It can sign in again straight away; use Restrict or Block to keep it out."],
+  restrict: ["Restrict", "Pauses this account: it can still sign in, but sees only a page asking to be unrestricted, with no readings or controls. Its extra access is taken away. Undo with Unrestrict."],
+  unrestrict: ["Unrestrict", "Gives this account back its normal approved access (looking only). Give zone editing or control again if it needs them."],
+  block: ["Block", "Shuts this account out completely: it can't use the website or ask for access. Its extra access is taken away. Undo with Unblock."],
+  unblock: ["Unblock", "Lets this account back in as approved (looking only)."],
+  delete: ["Delete", "Removes the account for good: its sign-in, its record and its history here. It can't be undone; the person would have to sign up again."]
 };
+/* ---- User Management: the account list and its actions ------------------------------------------------------------------- */
+
 function renderUserManagement() {
   const container = document.getElementById("usersContainer");
   if (!container) return;
@@ -1942,7 +2395,7 @@ function renderUserManagement() {
     // Same exclusion for ESP1's device UID as defense-in-depth, though nothing today ever creates a
     // /users record for it. Kept separate from "is this row the person actually viewing the screen"
     // below -- with more than one operator account, a row is not automatically "you" just because it's *an* operator.
-    const isAnyOperator = OPERATOR_UIDS.includes(uid) || uid === ESP1_DEVICE_UID;
+    const isAnyOperator = isOperatorUid(uid) || uid === ESP1_DEVICE_UID;
     const isViewerSelf = uid === auth.currentUser?.uid;
     // Temporary Manual/Test + System access (see canAccessPrivilegedTabs() in the capability-check
     // section above) -- only ever meaningful for an approved, non-operator account; an operator
@@ -1983,27 +2436,43 @@ function renderUserManagement() {
     }
     const tone = status === "approved" ? "active" : (status === "pending" || status === "restricted") ? "off" : "danger";
     const tones = { delete: " danger", block: " warn", revoketemp: " warn", withholdsubop: " warn", takezones: " warn", takecontrol: " warn" };
-    const buttons = actions.map(action => {
+    // Every button with its (i) beside it (25 Nov 2026, the owner: "a small i on restrict, block and delete"). The icon is
+    // a sibling, never inside the button, as everywhere else on this page.
+    const button = action => {
       const btn = `<button type="button" class="user-action${tones[action] || ""}" data-user-action="${action}" data-uid="${escapeHtml(uid)}">${escapeHtml(USER_ACTION_LABEL[action])}</button>`;
-      // The two grants look alike at a glance, so each says how it ends. The icon is a sibling, never inside the
-      // button, as everywhere else on this page.
       const info = USER_ACTION_INFO[action];
       return info
-        ? `<span class="btn-with-info">${btn}<button type="button" class="info-icon" aria-haspopup="dialog" aria-expanded="false" aria-label="About ${info[0]}" data-info-title="${info[0]}" data-info-text="${info[1]}" data-help="${/zones$|control$/.test(action) ? "help-access" : "help-grants"}">i</button></span>`
+        ? `<span class="btn-with-info">${btn}<button type="button" class="info-icon" aria-haspopup="dialog" aria-expanded="false" aria-label="About ${escapeHtml(info[0])}" data-info-title="${escapeHtml(info[0])}" data-info-text="${escapeHtml(info[1])}" data-help="${USER_ACTION_HELP(action)}">i</button></span>`
         : btn;
+    };
+    // Arranged by what they are about (25 Nov 2026, the owner: "properly arrange"): a decision on the account, what it
+    // may do, extra access, and the account itself (signing out, restricting, blocking, deleting) last, apart.
+    const groupsOfActions = USER_ACTION_GROUPS.map(([label, list]) => {
+      const present = list.filter(action => actions.includes(action));
+      if (!present.length) return "";
+      return `<div class="ua-group${label === "Account" ? " is-account" : ""}"><span class="ua-label">${escapeHtml(label)}</span><div class="ua-buttons">${present.map(button).join("")}</div></div>`;
     }).join("");
     // Zone editing and Control aren't spelled out here (the owner's choice, 6 Nov 2026): the Give / Take back buttons
-    // beside the row already say which the account has.
-    const access = [];
-    if (tempActive) access.push(`Can use Manual/Test, System and the rig lock until ${timeOfDayText(new Date(u.tempAccessUntil))} (1-hour access).`);
-    if (subOpActive) access.push("Sub-operator: can use Manual/Test, System (including the AC voltage and current limits) and the rig lock until you remove it.");
-    return `<article class="user-row" data-email="${escapeHtml(u?.email || "")}">
+    // already say which the account has. The two time-limited or standing extras are, as short chips.
+    const grants = [];
+    if (tempActive) grants.push([`1-hour access until ${timeOfDayText(new Date(u.tempAccessUntil))}`, "Can use Manual/Test, System, Diagnostics and the system lock until then."]);
+    if (subOpActive) grants.push(["Sub-operator", "Can use Manual/Test, System (including the AC voltage and current limits), Diagnostics and the system lock until you remove it."]);
+    const name = u?.name || "(no name)";
+    const rowTone = ["disabled", "rejected"].includes(status) ? " is-danger" : ["pending", "restricted"].includes(status) ? " is-waiting" : "";
+    return `<article class="user-row${rowTone}" data-email="${escapeHtml(u?.email || "")}">
       <div class="user-row-info">
-        <strong>${escapeHtml(u?.name || "(no name)")}${isViewerSelf ? " (you, the operator)" : ""}</strong>
-        <span class="muted">${escapeHtml(u?.email || "(no email)")}</span>
-        <span class="${presence.active ? "user-online" : isOnline ? "user-idle" : "muted"}">${escapeHtml(presenceLabel)}</span>
-        <span class="muted">Signed up ${escapeHtml(created)}</span>
-        ${access.map(line => `<span class="user-access">${escapeHtml(line)}</span>`).join("")}
+        <div class="user-row-head">
+          <span class="user-avatar" aria-hidden="true">${escapeHtml(String(name).trim().charAt(0).toUpperCase() || "?")}</span>
+          <span class="user-row-names">
+            <strong>${escapeHtml(name)}${isViewerSelf ? " (you, the operator)" : ""}</strong>
+            <span class="muted">${escapeHtml(u?.email || "(no email)")}</span>
+          </span>
+        </div>
+        <div class="user-row-meta">
+          <span class="${presence.active ? "user-online" : isOnline ? "user-idle" : "muted"}">${escapeHtml(presenceLabel)}</span>
+          <span class="muted">Signed up ${escapeHtml(created)}</span>
+        </div>
+        ${grants.length ? `<div class="user-grants">${grants.map(([label, title]) => `<span class="user-grant is-extra" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`).join("")}</div>` : ""}
         ${recent.length
           ? `<details class="user-activity" data-uid="${escapeHtml(uid)}"${expandedActivityUids.has(uid) ? " open" : ""}>
               <summary>Last action: ${escapeHtml(rawText(recent[0]?.what, "?"))}, ${escapeHtml(formatAge(serverNow() - Number(recent[0]?.at || 0)))} ago${recent.length > 1 ? ` (${recent.length} in the list)` : ""}</summary>
@@ -2014,12 +2483,12 @@ function renderUserManagement() {
           : `<span class="muted">No recent actions on the website.</span>`}
       </div>
       <span class="device-status ${isAnyOperator ? "active" : tone}">${escapeHtml(isAnyOperator ? "OPERATOR" : STATUS_DISPLAY_LABEL[status] || status.toUpperCase())}</span>
-      <div class="user-row-actions">${buttons}</div>
+      ${groupsOfActions ? `<div class="user-actions user-row-actions">${groupsOfActions}</div>` : ""}
     </article>`;
   };
   // An operator's own sign-in can leave a "pending" record (the sign-in path recreates a missing one for any
   // account), so operator accounts get a group of their own, rather than being counted as waiting for approval.
-  const isOperatorRow = ([uid]) => OPERATOR_UIDS.includes(uid);
+  const isOperatorRow = ([uid]) => isOperatorUid(uid);
   const known = new Set(USER_GROUPS.map(([status]) => status));
   const groups = [...USER_GROUPS, ["", "Other"], ["operator", "Operator accounts"]].map(([status, title]) => {
     const members = status === "operator" ? rows.filter(isOperatorRow)
@@ -2032,6 +2501,7 @@ function renderUserManagement() {
     </section>`;
   });
   container.innerHTML = requestsSectionHtml() + groups.join("");
+  renderOperatorPanel();   // its account picker follows the same list
 }
 /* The one privileged operation this static site cannot do itself: deleting another user's
  * Firebase Auth identity. Calls the operator-only endpoint in delete-user-api/ (a separate Vercel
@@ -2104,7 +2574,7 @@ document.getElementById("usersContainer")?.addEventListener("click", event => {
   if (!button) return;
   const uid = button.dataset.uid;
   const action = button.dataset.userAction;
-  if (!uid || !action || OPERATOR_UIDS.includes(uid) || uid === ESP1_DEVICE_UID) return; // matches renderUserManagement()'s own guard
+  if (!uid || !action || isOperatorUid(uid) || uid === ESP1_DEVICE_UID) return; // matches renderUserManagement()'s own guard
   const row = button.closest(".user-row");
   const name = row?.querySelector(".user-row-info strong")?.textContent || "this account";
   const email = row?.dataset.email || "";
@@ -2129,7 +2599,7 @@ document.getElementById("usersContainer")?.addEventListener("click", event => {
     const zones = action === "takezones";
     if (!confirm(zones
       ? `Take back ${name}'s zone editing? They can still see every column, and can ask again.`
-      : `Take back ${name}'s control access? They lose the Controls and Diagnostics tabs and the Emergency stop, and can ask again.`)) return;
+      : `Take back ${name}'s control access? They lose the Controls tab and the Emergency stop, and can ask again.`)) return;
     run(() => db.ref(`users/${uid}/${zones ? "zoneEditAccess" : "controlAccess"}`).remove(), zones ? "Took back zone editing" : "Took back control");
     return;
   }
@@ -2160,7 +2630,7 @@ document.getElementById("usersContainer")?.addEventListener("click", event => {
     // TEMP_ACCESS_DURATION_MS from the moment the write actually lands, so a slow request can't
     // grant longer than intended. grantTempAccess() anchors to Firebase's own server clock rather
     // than this browser's Date.now() -- see its own comment (bug report, 2026-09-10) for why.
-    if (!confirm(`Give ${name} 1-hour access to Manual/Test, System and the rig lock? It ends by itself after an hour.`)) return;
+    if (!confirm(`Give ${name} 1-hour access to Manual/Test, System, Diagnostics and the system lock? It ends by itself after an hour.`)) return;
     run(() => grantTempAccess(uid), "Gave 1-hour access");
     return;
   }
@@ -2172,7 +2642,7 @@ document.getElementById("usersContainer")?.addEventListener("click", event => {
     // Persistent elevation, not a role change -- status stays "approved" throughout, same as temp
     // access above. No expiry: stays in effect until an operator withholds it again. Given by an operator, never
     // asked for (the owner's design): a Sub-operator has no request buttons.
-    if (!confirm(`Make ${name} a Sub-operator? They can use Manual/Test, System (including the AC voltage and current limits) and the rig lock until you remove it.`)) return;
+    if (!confirm(`Make ${name} a Sub-operator? They can use Manual/Test, System (including the AC voltage and current limits), Diagnostics and the system lock until you remove it.`)) return;
     run(() => db.ref().update({
       [`users/${uid}/subOperator`]: true,
       [`accessRequests/${uid}/zones`]: null,
@@ -2207,7 +2677,239 @@ document.getElementById("usersContainer")?.addEventListener("click", event => {
   run(() => db.ref().update(updates), done);
 });
 
-function writeZoneProfile(zone) {
+/* ---- Operator role: add an operator, or hand the role over (25 Nov 2026) ----------------------------------------------
+ * The owner: "a function that you can transfer or add an operator account to other account. That needs confirmation thru
+ * email of the current operator account, like code." This page asks delete-user-api/api/operator-code.js to email a
+ * 6-digit code to this operator's own address, then sends the code back; the server makes the change in operators/ (with
+ * the Admin SDK) only then. The rules refuse every page a write to operators/, so the page can't skip the code.
+ * Add: the account becomes an operator too. Hand over: it becomes the operator, and this account an approved one. Step
+ * down (26 Nov 2026, the owner: "hand my role over without adding some approved account to swap. More like I retire as
+ * operator"): this account becomes an approved one, and nobody new an operator; a button of its own, shown only while
+ * another listed operator stays (the owner, later that day: "If there are 2 operators, each of them have step down
+ * button. But if only one operator, it needs to handover or add another"). The hidden backup operator can only add.
+ * The code always goes to the operator who asks (the owner's choice, 26 Nov 2026). The registry is read live, so a
+ * change shows at once on every open page. */
+let myOperatorRef = null;      // operators/<my uid>: a role added or handed over, live
+let allOperatorsRef = null;    // operators/: the whole registry, while this account is an operator
+let lastOperatorRole;          // undefined until the first answer after a sign-in
+const opFlow = { pending: null };   // { action, target, name, sentTo, expiresAt } while a code is out
+
+function attachOperatorRegistry(uid) {
+  detachOperatorRegistry();
+  myOperatorRef = db.ref(`operators/${uid}`);
+  myOperatorRef.on("value", snapshot => {
+    const entry = snapshot.val();
+    if (entry === null) delete operatorRegistry[uid]; else operatorRegistry[uid] = entry;
+    onOperatorRoleChanged();
+  }, error => console.warn("Could not read this account's operator entry", error));
+}
+function detachOperatorRegistry() {
+  myOperatorRef?.off();
+  myOperatorRef = null;
+  allOperatorsRef?.off();
+  allOperatorsRef = null;
+  operatorRegistry = {};
+  lastOperatorRole = undefined;
+  opFlow.pending = null;
+}
+// Who else is an operator, for User Management: the whole registry, which the rules let only operators read.
+function syncAllOperatorsListener() {
+  const op = isOperator();
+  if (op && !allOperatorsRef && db) {
+    allOperatorsRef = db.ref("operators");
+    allOperatorsRef.on("value", snapshot => {
+      operatorRegistry = { ...(snapshot.val() || {}) };
+      onOperatorRoleChanged();
+      renderUserManagement();
+    }, error => {
+      allOperatorsRef = null;
+      if (error?.code !== "PERMISSION_DENIED") console.warn("Could not read the operator registry", error);
+    });
+  } else if (!op && allOperatorsRef) {
+    allOperatorsRef.off();
+    allOperatorsRef = null;
+    const me = auth?.currentUser?.uid;
+    operatorRegistry = me && me in operatorRegistry ? { [me]: operatorRegistry[me] } : {};
+  }
+}
+// Everything that follows from being an operator or not, redone when that changes mid-session.
+function onOperatorRoleChanged() {
+  const op = isOperator();
+  if (op === lastOperatorRole) { renderOperatorPanel(); return; }
+  const was = lastOperatorRole;
+  lastOperatorRole = op;
+  if (was !== undefined) {
+    showToast(op ? "You are now an operator: User Management is open to you." : "You are no longer an operator. Your account stays approved.", op ? "completed" : "");
+  }
+  syncLiveDataAccess();
+  renderAccountStatus();
+  renderBlockedScreen();
+  renderWaitingScreen();
+  refreshOperatorUI();
+  syncControlAvailability();
+  syncZoneEditCapability();
+}
+
+function operatorApiUrl() {
+  if (window.OPERATOR_API_URL) return window.OPERATOR_API_URL;
+  const del = window.DELETE_USER_API_URL;   // the same Vercel project as the delete-user function
+  return del && !del.includes("YOUR-PROJECT") ? del.replace(/\/delete-user\/?$/, "/operator-code") : "";
+}
+async function operatorApi(body) {
+  const url = operatorApiUrl();
+  if (!url) throw new Error("The operator service isn't set up yet (OPERATOR_API_URL in firebase-config.js).");
+  const idToken = await auth.currentUser.getIdToken();
+  let response;
+  try {
+    response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${idToken}` }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error("Could not reach the operator service. Check this browser's connection and try again.");
+  }
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `The operator service answered ${response.status}.`);
+  return result;
+}
+
+// The panel: who is an operator now, the account picker (approved accounts that aren't operators), and the code box.
+let opTargetsSig = "";
+function renderOperatorPanel() {
+  const panel = document.getElementById("opPanel");
+  if (!panel) return;
+  const op = isOperator();
+  if (panel.hidden !== !op) panel.hidden = !op;
+  if (!op) return;
+  const me = auth?.currentUser?.uid;
+  const users = lastKnownUsers || {};
+  const label = uid => users[uid]?.name || users[uid]?.email || "An operator account";
+  // The backup operator is never listed.
+  const operators = [...new Set([ORIGINAL_OPERATOR_UID, ...Object.keys(operatorRegistry), ...Object.keys(users)])]
+    .filter(uid => uid !== BACKUP_OPERATOR_UID && isOperatorUid(uid));
+  const list = document.getElementById("opList");
+  if (list) {
+    const html = operators.length ? operators.map(uid => `<li><span class="user-avatar" aria-hidden="true">${escapeHtml(String(label(uid)).trim().charAt(0).toUpperCase() || "?")}</span><span>${escapeHtml(label(uid))}${uid === me ? " (you)" : ""}</span></li>`).join("")
+      : `<li class="muted">Only you.</li>`;
+    if (list.innerHTML !== html) list.innerHTML = html;
+  }
+  const select = document.getElementById("opTarget");
+  if (select) {
+    const candidates = Object.entries(users)
+      .filter(([uid, u]) => u?.status === "approved" && !isOperatorUid(uid) && uid !== ESP1_DEVICE_UID && uid !== BACKUP_OPERATOR_UID)
+      .sort((a, b) => String(a[1]?.name || "").localeCompare(String(b[1]?.name || "")));
+    const sig = JSON.stringify(candidates.map(([uid, u]) => [uid, u?.name, u?.email]));
+    if (sig !== opTargetsSig) {
+      opTargetsSig = sig;
+      const keep = select.value;
+      select.replaceChildren(new Option(candidates.length ? "Choose an approved account" : "No approved account to choose", ""),
+        ...candidates.map(([uid, u]) => new Option(`${u?.name || "(no name)"}${u?.email ? ` (${u.email})` : ""}`, uid)));
+      if (candidates.some(([uid]) => uid === keep)) select.value = keep;
+    }
+  }
+  // The backup operator can only add: it is the way back in, so it never stops being an operator.
+  const backup = me === BACKUP_OPERATOR_UID;
+  const transferLabel = document.getElementById("opTransferLabel");
+  if (transferLabel && transferLabel.hidden !== backup) transferLabel.hidden = backup;
+  if (backup) { const add = document.querySelector('#opForm input[name="opAction"][value="add"]'); if (add) add.checked = true; }
+  // Step down: only while another listed operator stays (the hidden backup isn't counted). The registry is read live, so
+  // when one of two operators steps down, the other's button goes at once; the server checks the same at the confirm.
+  const stepDown = document.getElementById("opStepDown");
+  const canStepDown = !backup && operators.includes(me) && operators.length >= 2;
+  if (stepDown && stepDown.hidden !== !canStepDown) stepDown.hidden = !canStepDown;
+  renderOperatorCodeBox();
+}
+const OP_ACTION_WORDS = {
+  add: p => ({ what: `add ${p.name} as an operator`, log: `Added an operator: ${p.name}`, done: `Done: ${p.name} is an operator now too.` }),
+  transfer: p => ({ what: `hand your operator role over to ${p.name}`, log: `Handed the operator role to ${p.name}`, done: `Done: ${p.name} is the operator now. Your account stays approved.` }),
+  retire: () => ({ what: "step down as an operator", log: "Stepped down as operator", done: "Done: you are no longer an operator. Your account stays approved." })
+};
+function renderOperatorCodeBox() {
+  const box = document.getElementById("opCodeBox");
+  const p = opFlow.pending;
+  if (p && Date.now() > p.expiresAt) opFlow.pending = null;
+  if (box) box.hidden = !opFlow.pending;
+  for (const id of ["opSendBtn", "opStepDownBtn"]) {
+    const button = document.getElementById(id);
+    if (button) button.disabled = Boolean(opFlow.pending);
+  }
+  if (!opFlow.pending) return;
+  setText("opCodeNote", `Sent to ${p.sentTo}, to ${OP_ACTION_WORDS[p.action](p).what}. It works until ${timeOfDayText(new Date(p.expiresAt))}.`);
+}
+
+// Asks the server to email the code, then shows the code box. add / transfer name an account; retire is this one.
+async function sendOperatorCode(action, target = "", name = "") {
+  const show = resultLine("opResult");
+  const buttons = ["opSendBtn", "opStepDownBtn"].map(id => document.getElementById(id)).filter(Boolean);
+  buttons.forEach(button => { button.disabled = true; });
+  show("Sending a code to your email…");
+  try {
+    const answer = await operatorApi(action === "retire" ? { step: "send", action } : { step: "send", action, target });
+    opFlow.pending = { action, target, name, sentTo: answer.sentTo || "your email", expiresAt: Date.now() + Number(answer.expiresInS || 600) * 1000 };
+    show(`A 6-digit code was sent to ${opFlow.pending.sentTo}. Type it below.`);
+    renderOperatorCodeBox();
+    document.getElementById("opCode")?.focus();
+  } catch (error) {
+    show(error.message, true);
+  } finally {
+    buttons.forEach(button => { button.disabled = Boolean(opFlow.pending); });
+  }
+}
+document.getElementById("opForm")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  const show = resultLine("opResult");
+  if (!isOperator()) { show("Only an operator can do this.", true); return; }
+  const select = document.getElementById("opTarget");
+  const target = select?.value || "";
+  const action = document.querySelector('#opForm input[name="opAction"]:checked')?.value || "add";
+  if (!target) { show("Choose an approved account first.", true); return; }
+  const name = select.selectedOptions[0]?.textContent || "that account";
+  if (action === "transfer" && !confirm(`Hand your operator role over to ${name}? You will become a normal approved account, and only an operator can give you access again. A code is sent to your email to confirm.`)) return;
+  await sendOperatorCode(action, target, name);
+});
+document.getElementById("opStepDownBtn")?.addEventListener("click", async () => {
+  if (!isOperator()) { resultLine("opResult")("Only an operator can do this.", true); return; }
+  if (!confirm("Step down as operator? You will become a normal approved account, and the other operators stay. Only an operator can give you the role back. A code is sent to your email to confirm.")) return;
+  await sendOperatorCode("retire");
+});
+document.getElementById("opConfirmBtn")?.addEventListener("click", async () => {
+  const show = resultLine("opResult");
+  const input = document.getElementById("opCode");
+  const code = String(input?.value || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(code)) { show("Type the 6 digits from the email.", true); input?.focus(); return; }
+  const p = opFlow.pending;
+  if (!p) { show("No code is waiting. Send a new one.", true); return; }
+  const button = document.getElementById("opConfirmBtn");
+  if (button) button.disabled = true;
+  try {
+    await operatorApi({ step: "confirm", code });
+    opFlow.pending = null;
+    if (input) input.value = "";
+    const words = OP_ACTION_WORDS[p.action](p);
+    logActivity(words.log.slice(0, 80));
+    show(words.done);
+    renderOperatorCodeBox();
+  } catch (error) {
+    show(error.message, true);
+    // The server has thrown the code away (expired, used up, or the change can't be made any more: e.g. the other
+    // operator stepped down first, so this one is the only one left).
+    if (/expired|new one|last try|Nothing was changed/i.test(error.message)) { opFlow.pending = null; renderOperatorCodeBox(); }
+  } finally {
+    if (button) button.disabled = false;
+  }
+});
+document.getElementById("opCode")?.addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); document.getElementById("opConfirmBtn")?.click(); }
+});
+document.getElementById("opCancelBtn")?.addEventListener("click", () => {
+  opFlow.pending = null;
+  const input = document.getElementById("opCode");
+  if (input) input.value = "";
+  renderOperatorCodeBox();
+  resultLine("opResult")("Cancelled. Nothing was changed.");
+  operatorApi({ step: "cancel" }).catch(() => {});   // the server forgets the code too (it would expire anyway)
+});
+
+/* ---- Column profiles (website only) and the activity log ----------------------------------------------------------------- */
+
+function writeZoneProfile(zone, extra = {}) {
   if (!currentUserIsSignedIn()) return;
   // Audit fix (2026-09-08): every other write path (queueCommand, writeManualHold) gates on
   // isApprovedUser(), not just sign-in. The Firebase rule already rejects this write for a
@@ -2224,7 +2926,8 @@ function writeZoneProfile(zone) {
     name: zone.name,
     crop: zone.defaultCrop,
     stage: zone.defaultStage,
-    updatedAt: firebase.database.ServerValue.TIMESTAMP
+    updatedAt: firebase.database.ServerValue.TIMESTAMP,
+    ...extra                       // { autoStage: null } when a crop change ends an auto stage (19 Nov 2026)
   }).catch(error => setCommandStatus(`Could not save dashboard-only zone profile: ${error.message}`, "error"));
 }
 
@@ -2264,6 +2967,8 @@ const SHOWN_IN_NEXT_REPORT = new Set(["EMERGENCY_STOP", "ESTOP_RECOVER", "ENABLE
 // run carries on. A cancel takes up to 3 s to be picked up, so this is easy to hit near the end of a countdown.
 // Only the run's own row and the snapshot can tell. The age limit is for rows left on "accepted" for good.
 const FORCED_RUN_LONGEST_MS = 15 * 60 * 1000;
+/* ---- Sending commands, and announcing ESP1's replies --------------------------------------------------------------------- */
+
 function forcedRunHasStarted() {
   if (liveData.diagnostics?.runProgress?.active === true) return true;
   return commandData.some(row => row.type === "FORCE_RUN" && row.status === "accepted"
@@ -2312,7 +3017,7 @@ function queueCommand(type, payload = {}, options = {}) {
   // individually. Firebase rules enforce the identical check server-side; this is the client-side
   // half, for a clean message instead of a silent rules rejection.
   if (!isApprovedUser()) {
-    setCommandStatus("Your account is awaiting operator approval before it can send commands to the rig.", "error");
+    setCommandStatus("Your account is awaiting operator approval before it can send commands to the system.", "error");
     return Promise.resolve(false);
   }
   // Access levels (2026-11-05): a column's own settings need Edit zones, everything else Control (the rules agree).
@@ -2338,7 +3043,7 @@ function queueCommand(type, payload = {}, options = {}) {
   }
   // The rules refuse everything but the stops while ESP1 reports the rig locked: say so instead of a bare refusal.
   if (rigLocked() && !LOCK_EXEMPT.has(type)) {
-    setCommandStatus(`${type.replaceAll("_", " ")} not sent: the rig is locked. Unlock it first (operators, and accounts with 1-hour access or Sub-operator, can).`, "error");
+    setCommandStatus(`${type.replaceAll("_", " ")} not sent: the system is locked. Unlock it first (operators, and accounts with 1-hour access or Sub-operator, can).`, "error");
     return Promise.resolve(false);
   }
   // A stop is never queued while ESP1 isn't reading the queue (2026-11-06, stopOfflineReason()); the rules refuse it
@@ -2354,14 +3059,22 @@ function queueCommand(type, payload = {}, options = {}) {
     setCommandStatus(`${type.replaceAll("_", " ")} not sent: this browser has lost its connection to Firebase. Try again once it's back.`, "error");
     return Promise.resolve(false);
   }
-  if (OFFLINE_CONFIRM_TYPES.has(type) && !deviceIsFresh() &&
+  if (OFFLINE_CONFIRM_TYPES.has(type) && !esp1Online() &&
       !confirm(`ESP1 appears offline. ${type.replaceAll("_", " ")} will wait in the queue and run whenever ESP1 reconnects, even if that is days from now. Queue it anyway?`)) {
     setCommandStatus(`${type.replaceAll("_", " ")} not sent.`);
     return Promise.resolve(false);
   }
-  if (!emergency && !deviceIsFresh()) {
-    setCommandStatus("Normal command not sent: ESP1 live status is stale or offline.", "error");
+  // A column's settings may wait for ESP1 (25 Nov 2026, the owner): options.queueOffline, SET_COLUMN only.
+  const waitsForEsp1 = Boolean(options.queueOffline) && type === "SET_COLUMN";
+  if (!emergency && !waitsForEsp1 && !esp1Online()) {
+    setCommandStatus(`Not sent: ESP1 isn't connected (${esp1HeardText()}).`, "error");
     return Promise.resolve(false);
+  }
+  // A stop while ESP1 answers but its report is old (19 Nov 2026): the rules want proof that ESP1 is reading the
+  // queue, so name the row it answered last (see esp1AnswerProof()). ESP1 ignores the extra field.
+  if (NOT_WITHDRAWABLE.has(type) && !deviceIsFresh()) {
+    const proof = esp1AnswerProof();
+    if (proof) payload = { ...payload, proof };
   }
   if (!emergency) {
     const remaining = COMMAND_COOLDOWN_MS - (Date.now() - lastCommandAt);
@@ -2450,7 +3163,7 @@ function activitySummary(type, payload) {
     case "RESTORE_DEFAULTS":   return "Restored factory settings";
     case "CLEAR_BATT_SWITCH":  return "Cleared the battery switch fault";
     case "TANK_CHECK_OK":      return "Confirmed the mixing tank was checked";
-    case "LCD_LOCK":           return p.action === "unlock" ? "Unlocked the rig" : "Locked the rig";
+    case "LCD_LOCK":           return p.action === "unlock" ? "Unlocked the system" : "Locked the system";
     default:                   return type;
   }
 }
@@ -2464,9 +3177,11 @@ function activitySummary(type, payload) {
 function queuedStatusText(type, payload, emergency) {
   // A stop only gets this far while ESP1 is reporting (stopOfflineReason() in queueCommand()).
   if (type === "EMERGENCY_STOP") return "Emergency stop queued. This is not physical-stop confirmation; wait for ESP1 status.";
-  if (type === "RECOVER") return `Recovery (${rawText(payload.action, "?")}) queued. This is not confirmation the rig has resumed; wait for ESP1 status.`;
+  if (type === "RECOVER") return `Recovery (${rawText(payload.action, "?")}) queued. This is not confirmation the system has resumed; wait for ESP1 status.`;
   if (type === "ESTOP_RECOVER") return "Return to normal queued. This is not confirmation ESP1 has recovered; wait for ESP1 status.";
   if (emergency) return `${type.replaceAll("_", " ")} queued. This is not confirmation it has taken effect; wait for ESP1 status.`;
+  // A column's settings while ESP1 is offline (25 Nov 2026): they wait for it, on purpose.
+  if (type === "SET_COLUMN" && !esp1Online()) return "Saved. The system is offline, so the change waits and is applied as soon as it is back online.";
   return `${type.replaceAll("_", " ")} queued. Waiting for ESP1 validation.`;
 }
 
@@ -2481,8 +3196,34 @@ function queuedStatusText(type, payload, emergency) {
 // ESP1's built-in watering windows (DEF_WIN_START / DEF_WIN_END in its main.cpp), in minutes after
 // midnight. ESP1 only publishes the window a column is using, so the page keeps the defaults to name
 // them while a column is on its own time.
-const DEFAULT_WINDOWS = { A: [360, 480], B: [480, 600], C: [360, 480] };
-const MODE_TEXT = { AUTO: "Water + nutrients when the soil needs them", IRRIGATION_ONLY: "Water only" };
+// 30 Nov 2026 (the owner: "change the default time to 6:00 am - 8:00 am. Since i notice the zone B is different"): every
+// column 6:00-8:00 AM, as ESP1 from 30 Nov 2026. Firmware before it has column B at 8:00-10:00 AM, so the window a
+// column on the default REPORTS wins (defaultWindow()): the page never names a time the rig doesn't use.
+const DEFAULT_WINDOWS = { A: [360, 480], B: [360, 480], C: [360, 480] };
+const seenDefaultWindows = {};      // the default each column last reported while on it (this page's session)
+function validWindow(w) {
+  return Array.isArray(w) && w.length === 2 && Number.isInteger(w[0]) && Number.isInteger(w[1]) &&
+         w[0] >= 0 && w[1] <= 1439 && w[0] < w[1];
+}
+// A column's default watering time: the window ESP1 reports while the column is on its default (that IS ESP1's default),
+// else the last one it reported so, else DEFAULT_WINDOWS.
+function defaultWindow(id) {
+  const z = liveData.sensors?.zones?.[id] || {};
+  if (hasValue(z.schedMode) && Number(z.schedMode) === 0) {
+    const w = windowPairs(z.windows)?.[0] ||
+              (hasValue(z.winStart) && hasValue(z.winEnd) ? [Number(z.winStart), Number(z.winEnd)] : null);
+    if (validWindow(w)) seenDefaultWindows[id] = w;
+  }
+  return seenDefaultWindows[id] || DEFAULT_WINDOWS[id] || [360, 480];
+}
+// Which defaults the zone cards' editors were built with ("Default: ... (once a day)"), so they're rebuilt when ESP1's
+// defaults change (a newer firmware flashed while a page is open).
+function defaultWindowsKey() {
+  return ["A", "B", "C"].map(id => defaultWindow(id).join("-")).join(",");
+}
+let zoneCardsDefaults = "";
+// "Water + Nutrients" (25 Nov 2026, the owner; it was "Water + nutrients when the soil needs them").
+const MODE_TEXT = { AUTO: "Water + Nutrients", IRRIGATION_ONLY: "Water only" };
 // ESP1's own limits for a target (columnTargetInRange() in its main.cpp).
 const TARGET_FIELDS = [
   { key: "targetN",  input: "cfgN",  label: "N",  unit: "ppm", min: 0, max: 2000, step: "1" },
@@ -2670,6 +3411,8 @@ function planCalendarHtml(id, { month, marks, defaultOp, today, editable, locked
     </div>`;
 }
 
+/* ---- A column's settings as ESP1 has them, in words ---------------------------------------------------------------------- */
+
 // What ESP1 has for a column right now.
 function zoneSettings(id) {
   const z = liveData.sensors?.zones?.[id] || {};
@@ -2701,10 +3444,17 @@ function zoneSettings(id) {
   if (!s.windows && s.ws !== null && s.we !== null) s.windows = [[s.ws, s.we]];
   // ESP1 applies a SET_COLUMN all at once or not at all, so a completed one is exactly what it now has.
   const stamp = Number(liveData.meta?.updatedAt || 0);
-  commandData
+  const confirmed = commandData
     .filter(c => c.type === "SET_COLUMN" && c.status === "completed" && c.payload?.col === id &&
                  Number(c.updatedAt || 0) + ZONE_CONFIRM_SETTLE_MS > stamp)
-    .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
+    .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+  // Offline edits (25 Nov 2026, the owner: "when the ESP is offline, I must be able to adjust the zone profiles and they will
+  // be sent later"): a change still waiting in the queue is shown as if made, marked pending (s.pending), so the card and
+  // the editor start from it. ESP1 runs queued rows in order whenever it reads the queue again, so the result is the same.
+  s.pending = commandData
+    .filter(c => c.type === "SET_COLUMN" && c.payload?.col === id && commandStillPending(c))
+    .sort((a, b) => Number(a.requestedAt || 0) - Number(b.requestedAt || 0));
+  [...confirmed, ...s.pending]
     .forEach(({ payload: p }) => {
       if (hasValue(p.enabled)) { s.known = true; s.enabled = p.enabled === true || Number(p.enabled) === 1; }
       if (p.mode === "AUTO" || p.mode === "IRRIGATION_ONLY") s.mode = p.mode;
@@ -2728,7 +3478,7 @@ function zoneSettings(id) {
   // shows before the next report does.
   s.operationToday = s.operation ? operationOn(s, rigTodayYmd()) : null;
   // On the default window ESP1 reports the default, whatever own times it has kept; on its own times, those.
-  if (s.sched === 0 && DEFAULT_WINDOWS[id]) s.windows = [DEFAULT_WINDOWS[id]];
+  if (s.sched === 0) s.windows = [defaultWindow(id)];
   else if (s.sched === 1 && s.ownWindows) s.windows = s.ownWindows;
   delete s.ownWindows;
   if (s.windows) [s.ws, s.we] = s.windows[0];
@@ -2742,8 +3492,8 @@ function windowListText(windows) {
 }
 function scheduleText(id, sched, windows) {
   if (sched === 0) {
-    const [ds, de] = DEFAULT_WINDOWS[id] || windows?.[0] || [null, null];
-    return `${clockSpan(ds, de)} (rig default)`;
+    const [ds, de] = defaultWindow(id);
+    return `${clockSpan(ds, de)} (default)`;
   }
   if (sched === 1 && windows?.length) return `${windowListText(windows)} (${windows.length > 1 ? "my own times" : "my own time"})`;
   return "Unavailable";
@@ -2757,15 +3507,16 @@ function targetsText(targets) {
     : `N ${t.targetN} · P ${t.targetP} · K ${t.targetK} ppm · pH ${t.targetPH}`;
 }
 // What it does, in two words (the long form is in its (i)).
-const MODE_SHORT = { AUTO: "Water + nutrients", IRRIGATION_ONLY: "Water only" };
+const MODE_SHORT = MODE_TEXT;   // the same two words since 25 Nov 2026
 
-// The same gate as every other control that reaches the rig (normalAllowed in syncControlAvailability()), as words:
-// why a column's switch or Save to rig is off, or "" when they can be used.
+// Why a column's switch or Save to rig is off, as words, or "" when they can be used. Since 25 Nov 2026 a column's
+// settings are NOT held back while ESP1 is offline (the owner): they wait in the queue and ESP1 applies them when it
+// reads it again (queueCommand's queueOffline). Only this browser being offline still stops them, because Firebase
+// would hold such a write in this page only, and lose it if the page closes.
 function rigControlBlock() {
   if (!currentUserIsSignedIn() || !isApprovedUser()) return "Needs an approved account.";
   if (!hasZoneEditAccess()) return NO_ZONE_EDIT_TITLE;
   if (!firebaseConnected) return "This browser has lost its connection to Firebase.";
-  if (!deviceIsFresh()) return "Needs a fresh ESP1 snapshot: ESP1 isn't reporting right now.";
   if (rigLocked()) return LOCKED_TITLE;
   return "";
 }
@@ -2785,25 +3536,52 @@ function dayTallyText(t) {
 // How far through today the column is, in a few words: "Not watered yet", "Done for today · Watered once (5.0 L)",
 // "Manual day: no scheduled watering". Only ESP1 from 5 Nov 2026 reports runsToday, from 6 Nov the tally (zones.today).
 // "Done" rather than "watered": ESP1 also closes the rest of the day on a STOP reply or a lost fault.
-function zoneTodayText(id, s, runs) {
-  if (s.known && !s.enabled) return "Switched off: not watered";
-  const tally = dayTallyText(liveData.sensors?.zones?.[id]?.today).replace(/^Today: /, "").replace(/\.$/, "");
+// In parts (25 Nov 2026), joined with " · " on the card: the one that says whether it was watered today carries state
+// "done" (Watered ..., Done for today) or "todo" (Not watered yet), and the card shows it as a coloured pill (the owner:
+// "highlight 'Not watered yet' or 'Watered'"). The words are unchanged.
+function zoneTodayParts(id, s, runs) {
+  if (s.known && !s.enabled) return [{ text: "Switched off: not watered", state: "off" }];
+  const todayTally = liveData.sensors?.zones?.[id]?.today;
+  const tally = dayTallyText(todayTally).replace(/^Today: /, "").replace(/\.$/, "");
   const parts = [];
   // Why ESP1 is passing a due column over (firmware of 18 Nov 2026), first.
-  if (s.skippedToday) parts.push("Skipped for the rest of today: a STOP reply or a lost fault closed the day");
-  else if (s.restMin) parts.push(`Resting ${s.restMin} more min after repeated faults`);
+  if (s.skippedToday) parts.push({ text: "Skipped for the rest of today: a STOP reply or a lost fault closed the day" });
+  else if (s.restMin) parts.push({ text: `Resting ${s.restMin} more min after repeated faults` });
   let fedNote = "";
-  if (s.operationToday === "MANUAL") parts.push("Manual day: no scheduled watering");
+  if (s.operationToday === "MANUAL") parts.push({ text: "Manual day: no scheduled watering", state: tally ? "" : "manual" });
   else if (s.runsToday !== null && s.sched !== null && !s.skippedToday) {
     const done = Math.min(s.runsToday, runs);
-    if (runs > 1) parts.push(`${done} of ${runs} watering times done`);
-    else if (done) parts.push("Done for today");
-    else if (!tally) parts.push("Not watered yet");
+    if (runs > 1) parts.push({ text: `${done} of ${runs} watering times done` });
+    else if (done) parts.push({ text: "Done for today", state: tally ? "" : "done" });
+    else if (!tally) parts.push({ text: "Not watered yet", state: "todo" });
     if (s.fedToday && s.mode === "AUTO" && done < runs) fedNote = "nutrients already in, the rest is plain water";
   }
-  if (tally) parts.push(tally.charAt(0).toUpperCase() + tally.slice(1));
-  if (fedNote) parts.push(fedNote);
-  return parts.length ? parts.join(" · ") : "Nothing reported yet";
+  if (tally) parts.push({ text: tally.charAt(0).toUpperCase() + tally.slice(1), state: Number(todayTally?.waterings) > 0 ? "done" : "todo" });
+  if (fedNote) parts.push({ text: fedNote });
+  return parts.length ? parts : [{ text: "Nothing reported yet" }];
+}
+// The Today line with its pill. Built from text nodes only: nothing from Firebase goes in as HTML.
+function renderZoneToday(id, s, runs) {
+  const el = document.getElementById(`zoneToday${id}`);
+  if (!el) return;
+  const parts = zoneTodayParts(id, s, runs);
+  const signature = JSON.stringify(parts);
+  if (el.dataset.sig === signature) return;          // runs on every report: only touch the page on a change
+  el.dataset.sig = signature;
+  let pilled = false;
+  const nodes = [];
+  parts.forEach((part, i) => {
+    if (i) nodes.push(" · ");
+    if (part.state && !pilled) {
+      pilled = true;
+      const pill = document.createElement("span");
+      pill.className = "zt-pill";
+      pill.dataset.state = part.state;
+      pill.textContent = part.text;
+      nodes.push(pill);
+    } else nodes.push(part.text);
+  });
+  el.replaceChildren(...nodes);
 }
 
 // The card's own words for what ESP1 does with the column (18 Nov 2026, the owner's second round: short, under this
@@ -2828,7 +3606,7 @@ function renderZoneSummary(zone) {
   if (ops) ops.dataset.op = off ? "off" : (s.operationToday || s.operation) === "MANUAL" ? "manual" : s.known ? "auto" : "none";
   renderZoneWeek(id, s);
   renderPlanView(id, s);
-  setText(`zoneToday${id}`, zoneTodayText(id, s, runs));
+  renderZoneToday(id, s, runs);
   setText(`zoneTargets${id}`, targetsText(s.targets));
   const offNote = document.getElementById(`zoneOffNote${id}`);
   if (offNote) offNote.hidden = !(s.known && !s.enabled);
@@ -2941,6 +3719,27 @@ function renderPlanEditor(id) {
   box.innerHTML = planCalendarHtml(id, { month: d.planMonth, marks: d.plan, defaultOp: d.operation || "AUTOMATIC", today, editable: true, locked });
   const clear = document.getElementById(`cfgPlanClear${id}`);
   if (clear) clear.disabled = locked || !plannedDays(d.plan, today).length;
+  syncAutoSettings(id);
+}
+
+// The Automatic settings group (25 Nov 2026, the owner): gone while the column is Manual, unless the day plan still has an
+// Automatic day, where those settings are used. Hiding never changes a value: nothing in it is sent unless changed.
+function syncAutoSettings(id) {
+  const d = zoneDrafts[id];
+  const group = document.getElementById(`cfgAuto${id}`);
+  const hint = document.getElementById(`cfgManualHint${id}`);
+  if (!d || !group) return;
+  const today = rigTodayYmd();
+  const autoDays = plannedDays(d.plan, today).filter(ymd => d.plan[ymd] === "A").length;
+  const manual = d.operation === "MANUAL";
+  const hide = manual && autoDays === 0;
+  if (group.hidden !== hide) {
+    group.hidden = hide;
+    if (!hide) group.classList.add("is-revealed");   // a short fold-in (style.css), only when it comes back
+  }
+  if (hint) hint.hidden = !hide;
+  setText(`cfgAutoNote${id}`, !manual ? "Used whenever this column runs Automatic."
+    : `Used only on the ${autoDays === 1 ? "Automatic day" : `${autoDays} Automatic days`} in the day plan above.`);
 }
 
 // default -> Manual -> Automatic -> default (the user's choice, 18 Nov 2026).
@@ -3001,15 +3800,21 @@ function renderZonePower(id, s = zoneSettings(id)) {
   const state = document.getElementById(`zonePowerState${id}`);
   const sentKey = zonePowerSent[id];
   const row = sentKey && commandData.find(c => c.id === sentKey);
-  const waiting = Boolean(sentKey) && (!row || row.status === "queued" || row.status === "received");
+  // The row is in commandData from the moment it is written (the listener fires before the push resolves), so a missing
+  // one has scrolled out of the newest 25: nothing more will come of it (23 Nov 2026; it waited forever before).
+  const waiting = Boolean(sentKey) && Boolean(row) && commandStillPending(row);
   if (sentKey && !waiting) delete zonePowerSent[id];
-  if (state) state.textContent = waiting ? "Sending…" : !s.known ? "Not reported" : s.enabled ? "On" : "Off";
+  // Offline (25 Nov 2026): the switch already shows the new position (zoneSettings() applies the waiting row); it says it
+  // is waiting for the system rather than "Sending…" for hours.
+  const offline = waiting && !esp1Online();
+  if (state) state.textContent = offline ? "Waiting" : waiting ? "Sending…" : !s.known ? "Not reported" : s.enabled ? "On" : "Off";
   if (!button) return;
   button.setAttribute("aria-checked", String(s.known && s.enabled));
   button.dataset.waiting = waiting ? "1" : "";
   const block = rigControlBlock();
   button.disabled = waiting || Boolean(block);
-  button.title = waiting ? "Waiting for ESP1." : block;
+  button.title = offline ? "Waiting for the system to come back online. Cancel the waiting change under the card to undo it."
+    : waiting ? "Waiting for the system." : block;
 }
 
 function toggleZonePower(id) {
@@ -3023,7 +3828,7 @@ function toggleZonePower(id) {
     result("Nothing was sent.");
     return;
   }
-  sendFromPanel(result, "SET_COLUMN", { col: id, enabled: turnOn ? 1 : 0 }).then(key => {
+  sendFromPanel(result, "SET_COLUMN", { col: id, enabled: turnOn ? 1 : 0 }, { queueOffline: true }).then(key => {
     if (!key) return;
     zonePowerSent[id] = key;
     renderZonePower(id);
@@ -3196,7 +4001,7 @@ function readZoneForm(id) {
   if (sched === "1" && d.sched !== "1" && !d.wins[0][0] && !d.wins[0][1]) {
     // Switching to own time starts from the window in use now, not from two blank boxes.
     const s = zoneSettings(id);
-    const [ws, we] = s.sched === 1 && s.windows ? s.windows[0] : (DEFAULT_WINDOWS[id] || [360, 480]);
+    const [ws, we] = s.sched === 1 && s.windows ? s.windows[0] : defaultWindow(id);
     d.wins[0] = [minutesToHhmm(ws), minutesToHhmm(we)];
     fillWindowRow(id, 0);
   }
@@ -3283,7 +4088,7 @@ function zoneEditPlan(id) {
     if (wins.some(([a, b]) => a === null || b === null)) {
       problems.push(count > 1 ? "Pick a start and an end for each watering time." : "Pick both a start and an end time for My own time.");
     } else if (wins.some(([a, b]) => a >= b)) {
-      problems.push(`${count > 1 ? "Each watering time" : "The watering time"} must start before it ends, on the same day: the rig can't water past midnight.`);
+      problems.push(`${count > 1 ? "Each watering time" : "The watering time"} must start before it ends, on the same day: the system can't water past midnight.`);
     } else if (late > 0) {
       problems.push(`The ${ORDINALS[late]} watering time must start after the ${ORDINALS[late - 1]} one ends. Put them in order through the day, without overlapping.`);
     } else if (s.sched !== 1 || !sameWindows(wins, s.windows)) {
@@ -3315,7 +4120,7 @@ function renderZoneChanges(id) {
   box.classList.toggle("error", problems.length > 0);
   box.textContent = problems.length ? problems.join(" ")
     : words.length ? `You changed ${words.join("; ")}.`
-    : "Nothing changed yet. ESP1 keeps what it has until you press Save to rig.";
+    : "Nothing changed yet. ESP1 keeps what it has until you press Save to system.";
   const save = document.getElementById(`cfgSave${id}`);
   if (save) save.dataset.nothing = words.length && !problems.length ? "" : "1";
   syncZoneSaveButton(id);
@@ -3340,7 +4145,8 @@ function saveZoneEditor(id) {
       !confirm(`Soil start ${payload.soilStart} % is at or under ${NPK_MIN_MOIST} %, where the NPK probe can't read the soil, so column ${id} would get water but never nutrients. Save it anyway?`)) {
     show("Nothing was sent."); return;
   }
-  sendFromPanel(show, "SET_COLUMN", payload).then(key => { if (key) closeZoneEditor(id); });
+  // While ESP1 is offline the change waits in the queue (25 Nov 2026, the owner); the card shows it as waiting.
+  sendFromPanel(show, "SET_COLUMN", payload, { queueOffline: true }).then(key => { if (key) closeZoneEditor(id); });
 }
 
 // The crop profile is the page's own planning note; the rig only learns a target through SET_COLUMN. This
@@ -3352,7 +4158,7 @@ function fillTargetsFromCrop(zone) {
   if (!crop || !stage || !zoneDrafts[id]) { show("That crop and stage has no stored profile. Nothing was filled in.", true); return; }
   Object.assign(zoneDrafts[id].targets, { targetN: String(stage.n), targetP: String(stage.p), targetK: String(stage.k), targetPH: String(stage.ph) });
   fillZoneForm(id);
-  zoneNote(id)(`Filled from ${cropLabel(crop)}, ${stage.name}. Check them, then press Save to rig.`);
+  zoneNote(id)(`Filled from ${cropLabel(crop)}, ${stage.name}. Check them, then press Save to system.`);
 }
 
 // Saved setups: the editor's values under a name, kept with the page's own zone config (ESP1 never reads
@@ -3381,7 +4187,7 @@ function saveColumnSettings(id) {
       if (zoneDrafts[id]) zoneDrafts[id].saveName = "";
       const name = document.getElementById(`cfgSaveName${id}`);
       if (name) name.value = "";
-      zoneNote(id)(`Saved as "${snapshot.name}". It isn't on the rig until you press Save to rig.`);
+      zoneNote(id)(`Saved as "${snapshot.name}". It isn't on the system until you press Save to system.`);
       logActivity(`Column ${id}: saved setup "${snapshot.name}"`);
     })
     .catch(error => show(`Could not save the setup: ${error.message}`, true));
@@ -3406,14 +4212,17 @@ function loadSavedSetup(zone, key) {
   }
   TARGET_FIELDS.forEach(f => { if (hasValue(chosen[f.key])) d.targets[f.key] = String(chosen[f.key]); });
   fillZoneForm(zone.id);
-  zoneNote(zone.id)(`Loaded "${rawText(chosen.name, "Untitled")}". Check it, then press Save to rig.`);
+  zoneNote(zone.id)(`Loaded "${rawText(chosen.name, "Untitled")}". Check it, then press Save to system.`);
 }
+
+/* ---- Zone cards: building them, their readings and gauges ---------------------------------------------------------------- */
 
 // Each column's latest SET_COLUMN outcome, under its own card, in words. ESP1's own reply follows in
 // brackets, and the dashboard's Command status keeps the full record.
 function renderColumnCommandResults() {
   activeZones.forEach(zone => {
     renderZoneSummary(zone);
+    renderZonePending(zone.id);
     const result = document.getElementById(`cfgResult${zone.id}`);
     if (!result) return;
     const latest = commandData
@@ -3428,13 +4237,43 @@ function renderColumnCommandResults() {
     }
     if (!latest) return;
     const reply = commandDetailText(latest, "");
-    result.textContent = latest.status === "completed" ? `Saved on ESP1${reply ? ` (its reply: ${reply})` : ""}.`
+    // A save that worked says nothing in Complete mode (the owner, 19 Nov 2026: remove "Saved on ESP1 (its reply:
+    // COL_B: enabled=1)"; the card itself shows the new values), and a plain "Saved on the rig." in Simple mode
+    // (.zone-saved, see style.css). A refusal or a wait still says so in both.
+    const saved = latest.status === "completed";
+    const waitingOffline = latest.status === "queued" && !esp1Online();
+    result.textContent = saved ? "Saved on the system."
       : latest.status === "rejected" || latest.status === "failed" ? `ESP1 refused it: ${reply || "no reason given"}.`
-      : latest.status === "withdrawn" ? "Withdrawn before ESP1 read it."
+      : latest.status === "withdrawn" ? "Cancelled before the system read it."
+      : waitingOffline ? "Saved here. It is sent when the system is back online."
       : "Sent. Waiting for ESP1…";
-    result.className = `control-result${commandStatusTone(latest.status) === "error" ? " error" : ""}`;
+    result.className = `control-result${saved ? " zone-saved" : ""}${commandStatusTone(latest.status) === "error" ? " error" : ""}`;
   });
 }
+
+// Changes waiting for ESP1 (25 Nov 2026): while it is offline, a column's saved changes wait in the queue. The card says so,
+// with a way to take them back (withdrawCommand(): only while still "queued"; the rules allow the same).
+function renderZonePending(id) {
+  const box = document.getElementById(`zonePending${id}`);
+  if (!box) return;
+  const rows = (zoneSettings(id).pending || []).filter(c => c.status === "queued");
+  const show = rows.length > 0 && !esp1Online();
+  box.hidden = !show;
+  if (!show) return;
+  const since = Math.min(...rows.map(c => Number(c.requestedAt || serverNow())));
+  sSet(`zonePendingText${id}`, `${rows.length === 1 ? "1 change is" : `${rows.length} changes are`} waiting: the system is offline (${esp1HeardText()}). ` +
+    `${rows.length === 1 ? "It is" : "They are"} applied as soon as it is back online. Saved ${agoText(Math.max(0, serverNow() - since))}.`);
+  const cancel = box.querySelector("[data-zone-cancel]");
+  if (cancel) cancel.hidden = !hasZoneEditAccess();
+}
+document.getElementById("dynamic-zones-container")?.addEventListener("click", event => {
+  const button = event.target.closest("button[data-zone-cancel]");
+  if (!button) return;
+  const id = button.dataset.zoneCancel;
+  const rows = (zoneSettings(id).pending || []).filter(c => c.status === "queued");
+  if (!rows.length || !confirm(`Cancel ${rows.length === 1 ? "the waiting change" : `the ${rows.length} waiting changes`} for column ${id}? The system never gets ${rows.length === 1 ? "it" : "them"}.`)) return;
+  rows.forEach(c => withdrawCommand(c.id));
+});
 
 function renderZonesUI() {
   const container = document.getElementById("dynamic-zones-container");
@@ -3448,6 +4287,7 @@ function renderZonesUI() {
   // Operation + day plan only for firmware that has them (18 Nov 2026). The plan views are built fresh below.
   const planOn = planSupported();
   zoneCardsPlan = planOn;
+  zoneCardsDefaults = defaultWindowsKey();
   Object.keys(planViewKeys).forEach(id => delete planViewKeys[id]);
   Object.keys(zoneWeekKeys).forEach(id => delete zoneWeekKeys[id]);
   activeZones.forEach(zone => {
@@ -3460,14 +4300,14 @@ function renderZonesUI() {
     const resolved = zoneCrop(zone);
     const crop = resolved.crop ? cropLabel(resolved.crop) : "--";
     const stage = resolved.stage ? resolved.stage.name : "--";
-    const reading = (label, valueId, noteId, infoText, help, note = "Crop profile: --", extra = "") => `
+    const reading = (label, valueId, noteId, infoText, help, note = "Target: --", extra = "") => `
         <div class="reading${extra ? ` ${extra}` : ""}">
           <dt>${label}${info(label, infoText, help)}</dt>
           <dd class="reading-value" id="${valueId}">Unavailable</dd>
           <dd class="reading-note"${noteId ? ` id="${noteId}"` : ""}>${note}</dd>
         </div>`;
     const draft = canEdit ? zoneDrafts[id] : null;
-    const [defStart, defEnd] = DEFAULT_WINDOWS[id] || [null, null];
+    const [defStart, defEnd] = defaultWindow(id);
 
     const power = canEdit
       ? `<div class="zone-power">
@@ -3477,25 +4317,28 @@ function renderZonesUI() {
         </div>`
       : `<div class="zone-power"><span class="zone-power-state" id="zonePowerState${id}">Not reported</span></div>`;
 
+    // Auto stage (19 Nov 2026): Complete mode only, under the crop and stage it moves on.
+    const autoBox = `<div class="auto-stage complete-only" id="autoStage${id}" aria-live="polite" hidden></div>`;
+    // "Crops" (25 Nov 2026, the owner; it was "Compared with"): the crop and stage the readings' targets come from.
     const compare = canEdit
       ? `<div class="zone-compare">
-          <span class="label-row">Compared with${info("Crop profile", "Pick the crop and stage growing here. A reading turns red when it is below that crop's number. This stays on the website: ESP1 never sees it. The crops and their numbers are under Crop profiles, below the columns.", "help-crop-profile")}</span>
+          <span class="label-row">Crops${info("Crops", "Pick the crop and stage growing here. Each reading's Target comes from it, and a reading turns red when it is below its target. This stays on the website: the system never sees it. The crops and their numbers are under Crop profiles, below the columns. Auto stage (Complete mode) moves the stage on by itself, by the Days of each stage.", "help-crop-profile")}</span>
           <select id="cropSelect${id}" aria-label="Crop growing in column ${id}"></select>
           <select id="growthStage${id}" aria-label="Growth stage in column ${id}"></select>
-        </div>`
-      : `<p class="zone-compare">Compared with ${escapeHtml(crop)}, ${escapeHtml(stage)}</p>`;
+        </div>${autoBox}`
+      : `<p class="zone-compare">Crops: ${escapeHtml(crop)}, ${escapeHtml(stage)}</p>${autoBox}`;
 
     // This week's plan and today, read-only, in place of the old "What ESP1 does with it" list (the owner's second round,
     // 18 Nov 2026): the same ids, in short words; what they mean is in the (i) icons. Changes go through Edit settings.
     const week = `
-        <div class="zone-section-head">
+        <div class="zone-section-head zone-week-head">
           <h4><svg class="si" aria-hidden="true"><use href="#si-calendar"/></svg>This week${info("This week", "Each day this week, by the controller's own date: A is Automatic (it waters at its watering times when the soil is dry), M is Manual (no scheduled watering that day). Today has a ring. Change the days in Edit settings, Day plan.", "help-operation")}</h4>
         </div>
         <ol class="zone-week" id="zoneWeek${id}" aria-label="Column ${id}: this week"></ol>
         <p class="zone-week-note" id="zoneWeekNote${id}"></p>
         <div class="zone-today-box">
           <p class="zone-today-line"><strong>Today</strong><span id="zoneWhen${id}" title="Watering times">Unavailable</span><span class="zt-dot" aria-hidden="true">·</span><span id="zoneToday${id}">Unavailable</span></p>
-          <p class="zone-today-line zt-sub"><span id="zoneDoes${id}" title="What it does">Unavailable</span>${info("What it does", "Water + nutrients: the controller adds nutrients when the soil is short of them, at most once a day. Water only: it never adds any.", "help-what-it-does")}<span class="zt-dot" aria-hidden="true">·</span><span id="zoneTargets${id}" title="Nutrient targets">Unavailable</span>${info("Targets", "The N, P and K levels the controller aims for, in ppm, and the pH. It adds nutrients when a reading falls short of one by the Fertigation gap. pH is recorded, not corrected.", "help-npk")}</p>
+          <p class="zone-today-line zt-sub"><span id="zoneDoes${id}" title="What it does">Unavailable</span>${info("What it does", "Water + Nutrients: the controller adds nutrients when the soil is short of them, at most once a day. Water only: it never adds any.", "help-what-it-does")}<span class="zt-dot" aria-hidden="true">·</span><span id="zoneTargets${id}" title="Nutrient targets">Unavailable</span>${info("Targets", "The N, P and K levels the controller aims for, in ppm, and the pH. It adds nutrients when a reading falls short of one by the Fertigation gap. pH is recorded, not corrected.", "help-npk")}</p>
         </div>`;
     const summary = `
         <div class="zone-ops-row">
@@ -3512,16 +4355,16 @@ function renderZonesUI() {
               <label class="line-name" for="cfg${key}${id}">${name}</label>
               <input type="range" class="line-range line-${key.toLowerCase()}" id="cfg${key}Range${id}" min="${min}" max="100" step="1" data-pair="cfg${key}${id}" aria-label="${name}, column ${id}"${linesOn ? "" : " disabled"}>
               <span class="line-num"><input type="number" id="cfg${key}${id}" min="${min}" max="100" step="1" inputmode="numeric" data-pair="cfg${key}Range${id}"${linesOn ? "" : " disabled"}><span aria-hidden="true">%</span></span>
-              <label class="line-def"><input type="checkbox" id="cfg${key}Def${id}"${linesOn ? "" : " disabled"}>Same as the System tab</label>
+              <label class="line-def"><input type="checkbox" id="cfg${key}Def${id}"${linesOn ? "" : " disabled"}>Default</label>
             </div>`;
     const lines = `
           <fieldset class="zone-lines">
-            <legend>Soil moisture lines${info("Soil moisture lines", `Water when drier than (Soil start): the controller waters this column at its watering times only when its soil is drier than this. Too wet above: wetter than this, the card says Too wet; it is a warning only. Same as the System tab follows the defaults there. Too wet must be at least ${THRESH_MIN_GAP} above Soil start.`, "help-soil-start")}</legend>
+            <legend>Soil moisture lines${info("Soil moisture lines", `Water when drier than (Soil start): the controller waters this column at its watering times only when its soil is drier than this. Too wet above: wetter than this, the card says Too wet; it is a warning only. Default uses the System tab's values for this line. Too wet must be at least ${THRESH_MIN_GAP} above Soil start.`, "help-soil-start")}</legend>
             ${lineRow("Start", "Water when drier than", 0)}
             ${lineRow("Wet", "Too wet above", THRESH_MIN_GAP)}
             <div class="line-preview" id="cfgLinePreview${id}" aria-hidden="true"><span class="lp-dry"></span><span class="lp-ok"></span><span class="lp-wet"></span><i class="lp-now"></i></div>
             <p class="line-legend" id="cfgLineLegend${id}"></p>
-            ${linesOn ? "" : `<p class="plan-wait">A column's own lines need ESP1's firmware of 18 Nov 2026 (b). Until the rig runs it, every column uses the System tab's Soil start, and Save to rig leaves these out.</p>`}
+            ${linesOn ? "" : `<p class="plan-wait">A column's own lines need ESP1's firmware of 18 Nov 2026 (b). Until the system runs it, every column uses the System tab's Soil start, and Save to system leaves these out.</p>`}
           </fieldset>`;
 
     const form = `
@@ -3532,23 +4375,34 @@ function renderZonesUI() {
               <label class="seg-opt"><input type="radio" name="cfgOps${id}" value="AUTOMATIC"${planOn ? "" : " disabled"}><span>Automatic</span></label>
               <label class="seg-opt"><input type="radio" name="cfgOps${id}" value="MANUAL"${planOn ? "" : " disabled"}><span>Manual</span></label>
             </div>
-            ${planOn ? "" : `<p class="plan-wait">ESP1 hasn't reported Manual or Automatic yet: it needs its firmware of 18 Nov 2026. Until it runs that, these stay off and Save to rig leaves them out; the rest of this form works as usual.</p>`}
+            ${planOn ? "" : `<p class="plan-wait">ESP1 hasn't reported Manual or Automatic yet: it needs its firmware of 18 Nov 2026. Until it runs that, these stay off and Save to system leaves them out; the rest of this form works as usual.</p>`}
           </fieldset>
           <fieldset class="plan-fieldset">
             <legend>Day plan${info("Day plan", "Click a day to set it for that date only: once for Manual, twice for Automatic, a third time to go back to the default above. Up to about two months ahead, by ESP1's own clock.", "help-operation")}</legend>
             <div id="cfgPlan${id}" class="plan-edit"></div>
             <button type="button" id="cfgPlanClear${id}" class="secondary small"${planOn ? "" : " disabled"}>Clear the day plan</button>
           </fieldset>
+          <!-- Manual (25 Nov 2026, the owner: "when the operation is switched to manual, all the settings below the calendar
+               ... that adjust the automatic must disappear"): shown instead of the Automatic settings group below. -->
+          <p class="manual-hint" id="cfgManualHint${id}" hidden><svg class="si" aria-hidden="true"><use href="#si-hand"/></svg><span>Manual: the system won't water this column by itself. Water it with <strong>Water a column now</strong> on Controls. Switch to Automatic, or plan an Automatic day, to see the automatic settings.</span></p>
+          <!-- Automatic settings (25 Nov 2026, the owner: "separate or add title to automatic settings"): everything that only
+               matters when the system waters by itself. Hidden while the column is Manual with no Automatic day planned;
+               what is in it stays as it is and is not sent. syncAutoSettings() shows or hides it. -->
+          <section class="auto-settings" id="cfgAuto${id}" aria-labelledby="cfgAutoTitle${id}">
+            <header class="auto-settings-head">
+              <h5 id="cfgAutoTitle${id}"><svg class="si" aria-hidden="true"><use href="#si-clock"/></svg>Automatic settings${info("Automatic settings", "What the system does by itself on Automatic days: water + nutrients or water only, when it waters, how dry the soil must be, and the nutrient targets. Manual days ignore them.", "help-operation")}</h5>
+              <p class="auto-settings-note" id="cfgAutoNote${id}">Used whenever this column runs Automatic.</p>
+            </header>
           <fieldset>
-            <legend>What it does${info("What it does", "Water + nutrients lets ESP1 add nutrients when the soil is short of them. Water only never adds any.", "help-what-it-does")}</legend>
-            <label class="choice"><input type="radio" name="cfgMode${id}" value="AUTO">Water + nutrients when the soil needs them</label>
+            <legend>What it does${info("What it does", "Water + Nutrients lets the system add nutrients when the soil is short of them. Water only never adds any.", "help-what-it-does")}</legend>
+            <label class="choice"><input type="radio" name="cfgMode${id}" value="AUTO">Water + Nutrients</label>
             <label class="choice"><input type="radio" name="cfgMode${id}" value="IRRIGATION_ONLY">Water only</label>
           </fieldset>
           <fieldset>
             <legend>When it runs${info("When it runs", multi
-              ? "Rig default uses the one window built into the firmware. My own time uses up to 4 times you pick, in order through the day, each ending the same day."
-              : "Rig default uses the window built into the firmware. My own time uses the start and end you pick, and must end the same day.", "help-set-time")}</legend>
-            <label class="choice"><input type="radio" name="cfgSched${id}" value="0">Rig default, ${clockSpan(defStart, defEnd)}, once a day</label>
+              ? "Default uses the one window built into the firmware. My own time uses up to 4 times you pick, in order through the day, each ending the same day."
+              : "Default uses the window built into the firmware. My own time uses the start and end you pick, and must end the same day.", "help-set-time")}</legend>
+            <label class="choice"><input type="radio" name="cfgSched${id}" value="0">Default: ${clockSpan(defStart, defEnd)} (once a day)</label>
             <label class="choice"><input type="radio" name="cfgSched${id}" value="1">My own time</label>
             ${multi ? `<label class="runs-pick">Waterings a day<select id="cfgRuns${id}">${ORDINALS.map((_, w) => `<option value="${w + 1}">${w + 1}</option>`).join("")}</select></label>` : ""}
             ${Array.from({ length: multi ? MAX_RUNS_PER_DAY : 1 }, (_, w) => `
@@ -3558,19 +4412,20 @@ function renderZonesUI() {
               <label>To<input id="${winInputId("cfgWinEnd", id, w)}" type="time"></label>
             </div>`).join("")}
             <p class="field-note">${multi
-              ? "At most once in each time, and only when the soil is drier than its Soil start. Nutrients go in at most once a day: later waterings that day are plain water. Times follow the rig's clock."
-              : "At most once a day, inside this time, when the soil is drier than its Soil start. Times follow the rig's clock."}</p>
+              ? "At most once in each time, and only when the soil is drier than its Soil start. Nutrients go in at most once a day: later waterings that day are plain water. Times follow the system's clock."
+              : "At most once a day, inside this time, when the soil is drier than its Soil start. Times follow the system's clock."}</p>
           </fieldset>
           ${lines}
           <fieldset>
-            <legend>Targets${info("Targets", "N, P and K in ppm (0 to 2000), pH from 3 to 9. A blank box leaves ESP1's value as it is.", "help-targets")}</legend>
+            <legend>Targets${info("Targets", "N, P and K in ppm (0 to 2000), pH from 3 to 9. A blank box leaves the system's value as it is.", "help-targets")}</legend>
             <div class="target-row">
               ${TARGET_FIELDS.map(f => `<label>${f.label}${f.unit ? ` (${f.unit})` : ""}<input id="${f.input}${id}" type="number" min="${f.min}" max="${f.max}" step="${f.step}" inputmode="decimal"></label>`).join("")}
             </div>
             <button type="button" id="cfgFromCrop${id}" class="secondary">Fill from crop profile (${escapeHtml(crop)}, ${escapeHtml(stage)})</button>
           </fieldset>
+          </section>
           <details class="zone-setups" id="zoneSetups${id}">
-            <summary>Saved setups${info("Saved setups", "Named copies of this form, kept on the website. Loading one fills the form; nothing reaches the rig until you press Save to rig.", "help-saved-setups")}</summary>
+            <summary>Saved setups${info("Saved setups", "Named copies of this form, kept on the website. Loading one fills the form; nothing reaches the system until you press Save to system.", "help-saved-setups")}</summary>
             <label>Load a saved setup<select id="cfgSavedList${id}"><option value="">Choose one</option></select></label>
             <div class="setup-save">
               <label>Save these as a setup<input id="cfgSaveName${id}" type="text" maxlength="40" placeholder="Name, for example Vegetative high-N"></label>
@@ -3579,7 +4434,7 @@ function renderZonesUI() {
           </details>
           <p class="zone-changes" id="zoneChanges${id}" aria-live="polite"></p>
           <div class="config-actions">
-            <button type="submit" id="cfgSave${id}">Save to rig</button>
+            <button type="submit" id="cfgSave${id}">Save to system</button>
             <button type="button" id="cfgCancel${id}" class="secondary">Cancel</button>
           </div>
         </form>`;
@@ -3611,19 +4466,21 @@ function renderZonesUI() {
           <div class="zone-section-head">
             <h4><svg class="si" aria-hidden="true"><use href="#si-beaker"/></svg>Readings</h4>
             <button type="button" class="zone-fold" data-z-readings="${id}" aria-expanded="${!hidden}" aria-controls="zoneReadings${id}">${hidden ? "Show" : "Hide"}</button>
+            <!-- Simple mode (25 Nov 2026, "only the essentials"): the readings and the crop picker stay folded until asked. -->
+            <button type="button" class="secondary zone-details-toggle" data-z-details="${id}" aria-expanded="${Boolean(zoneDetailsOpen[id])}" aria-controls="zoneReadings${id}"><span>${zoneDetailsOpen[id] ? "Hide readings" : "Show readings"}</span><svg class="si s-chev" aria-hidden="true"><use href="#si-chevron"/></svg></button>
           </div>
           <p class="zone-off-note" id="zoneOffNote${id}" hidden>This column is off. ESP1 isn't watering it, and isn't sending its readings. Its settings are kept.</p>
           <dl class="reading-grid" id="zoneReadings${id}">
             <div class="reading reading-gauge complete-only">
-              <dt>Soil moisture${info("Soil moisture", "The column's main moisture figure. ESP1 waters it when this is below its Soil start, the marked line on the gauge. The other mark is what the crop profile wants.", "help-moisture")}</dt>
+              <dt>Soil moisture${info("Soil moisture", "The column's main moisture figure. The system waters it when this is below its Soil start, the marked line on the gauge. The other mark is the crop's target.", "help-moisture")}</dt>
               <dd class="gauge-wrap">${moistureGaugeSvg(id)}</dd>
               <dd class="reading-value" id="soil${id}">Unavailable</dd>
-              <dd class="reading-note note-crop" id="targetMoisture${id}">Crop profile: --</dd>
+              <dd class="reading-note note-crop" id="targetMoisture${id}">Target: --</dd>
               <dd class="reading-note note-start" id="soilStartNote${id}">Waters below 35 %</dd>
             </div>
-            ${reading("Nitrogen (N)", `nitrogen${id}`, `targetN${id}`, "Nitrogen in the soil, in ppm, from the 7-in-1 probe. Red: below the crop profile's number.", "help-npk")}
-            ${reading("Phosphorus (P)", `phosphorus${id}`, `targetP${id}`, "Phosphorus in the soil, in ppm. Red: below the crop profile's number.", "help-npk")}
-            ${reading("Potassium (K)", `potassium${id}`, `targetK${id}`, "Potassium in the soil, in ppm. Red: below the crop profile's number.", "help-npk")}
+            ${reading("Nitrogen (N)", `nitrogen${id}`, `targetN${id}`, "Nitrogen in the soil, in ppm, from the 7-in-1 probe. Red: below the target.", "help-npk")}
+            ${reading("Phosphorus (P)", `phosphorus${id}`, `targetP${id}`, "Phosphorus in the soil, in ppm. Red: below the target.", "help-npk")}
+            ${reading("Potassium (K)", `potassium${id}`, `targetK${id}`, "Potassium in the soil, in ppm. Red: below the target.", "help-npk")}
             ${reading("Soil pH", `soilPH${id}`, `targetPH${id}`, "How acidic (under 7) or alkaline (over 7) the soil is.", "help-soil-ec")}
             ${reading("Soil EC", `soilEC${id}`, `targetEC${id}`, "Dissolved nutrients in the soil, in µS/cm. Higher means richer.", "help-soil-ec")}
             ${reading("NPK probe moisture", `npkMoist${id}`, "", "The NPK probe's own moisture reading. It counts toward Soil moisture when the two agree.", "help-moisture", "Counts toward soil moisture when it agrees", "complete-only")}
@@ -3636,10 +4493,26 @@ function renderZonesUI() {
           <div class="plan-view complete-only" id="planView${id}" hidden></div>
           ${draft ? form : summary}
           <p id="cfgResult${id}" class="control-result" aria-live="polite"></p>
+          <div class="zone-pending" id="zonePending${id}" hidden>
+            <svg class="si" aria-hidden="true"><use href="#si-clock"/></svg>
+            <p id="zonePendingText${id}" aria-live="polite"></p>
+            <button type="button" class="secondary small" data-zone-cancel="${id}">Cancel it</button>
+          </div>
         </section>
       </div>`;
     block.classList.toggle("readings-hidden", hidden);
+    block.classList.toggle("s-details-open", Boolean(zoneDetailsOpen[id]));
+    block.dataset.stage = resolved.stage?.key || "";      // what the card shows, for syncAutoStages()
     container.appendChild(block);
+    renderAutoStage(zone);
+    // Auto stage buttons (data-auto-*), for the accounts that get them.
+    block.querySelector(`#autoStage${id}`)?.addEventListener("click", event => {
+      const button = event.target.closest("button");
+      if (!button || button.disabled) return;
+      if (button.dataset.autoStart) startAutoStage(zone);
+      else if (button.dataset.autoPause) pauseAutoStage(zone, button.dataset.pause === "1");
+      else if (button.dataset.autoEnd) endAutoStage(zone);
+    });
 
     if (canEdit) {
       block.querySelector(`#zonePower${id}`)?.addEventListener("click", () => toggleZonePower(id));
@@ -3699,14 +4572,25 @@ function renderZonesUI() {
       const stageSelect = block.querySelector(`#growthStage${id}`);
       cropLibrary().forEach(c => cropSelect.add(new Option(cropLabel(c), c.key, false, c.key === resolved.crop?.key)));
       populateStageOptions(zone, stageSelect);
+      // While an auto stage runs it picks the stage (19 Nov 2026); the crop can still change, which ends it.
+      if (autoStageState(zone)?.valid) {
+        stageSelect.disabled = true;
+        stageSelect.title = "Auto stage picks the stage. End it (below) to pick one by hand.";
+      }
       cropSelect.addEventListener("change", () => {
+        const hadAuto = Boolean(zone.autoStage);
+        if (hadAuto && !confirm(`Change column ${id}'s crop? That ends its auto stage.`)) {
+          cropSelect.value = zone.defaultCrop;
+          return;
+        }
         zone.defaultCrop = cropSelect.value;
         zone.defaultStage = findCrop(zone.defaultCrop)?.stages[0]?.key || "";
+        zone.autoStage = null;
         populateStageOptions(zone, stageSelect);
         updateZoneTargets(zone);
-        writeZoneProfile(zone);
+        writeZoneProfile(zone, hadAuto ? { autoStage: null } : {});
         const { crop, stage } = zoneCrop(zone);
-        if (crop) logActivity(`Column ${id}: compared with ${cropLabel(crop)}${stage ? `, ${stage.name}` : ""}`);
+        if (crop) logActivity(`Column ${id}: compared with ${cropLabel(crop)}${stage ? `, ${stage.name}` : ""}${hadAuto ? " (auto stage ended)" : ""}`);
       });
       stageSelect.addEventListener("change", () => {
         zone.defaultStage = stageSelect.value;
@@ -3733,16 +4617,16 @@ function populateStageOptions(zone, stageSelect) {
 }
 
 // The crop profile's reference numbers, under each reading. Planning only: ESP1's own targets are the
-// card's Targets line.
+// card's Targets line. Called "Target" on the card since 25 Nov 2026 (the owner: change "crop profile" to "Target").
 function updateZoneTargets(zone) {
   const target = zoneCrop(zone).stage;
   if (!target) return;
-  setText(`targetN${zone.id}`, `Crop profile: ${target.n} ppm`);
-  setText(`targetP${zone.id}`, `Crop profile: ${target.p} ppm`);
-  setText(`targetK${zone.id}`, `Crop profile: ${target.k} ppm`);
-  setText(`targetPH${zone.id}`, `Crop profile: ${target.ph}`);
-  setText(`targetEC${zone.id}`, `Crop profile: ${Math.round(target.ec * 1000)} µS/cm`);
-  setText(`targetMoisture${zone.id}`, `Crop profile: ${target.moisture} %`);
+  setText(`targetN${zone.id}`, `Target: ${target.n} ppm`);
+  setText(`targetP${zone.id}`, `Target: ${target.p} ppm`);
+  setText(`targetK${zone.id}`, `Target: ${target.k} ppm`);
+  setText(`targetPH${zone.id}`, `Target: ${target.ph}`);
+  setText(`targetEC${zone.id}`, `Target: ${Math.round(target.ec * 1000)} µS/cm`);
+  setText(`targetMoisture${zone.id}`, `Target: ${target.moisture} %`);
 }
 
 function zoneMetric(zone, metric, id, digits, unit, targetKey) {
@@ -3859,6 +4743,20 @@ function canEditCrops() {
 function columnList(ids) {
   return ids.length > 1 ? `${ids.slice(0, -1).join(", ")} and ${ids.at(-1)}` : ids[0] || "";
 }
+// What the dashboard calls each zone (26 Nov 2026, the owner: "change the Column A, B, and C to Zone A, B and C, or in
+// what's been renamed on the zone profile cards. Also for next watering"): its Zone profiles name once someone renamed it
+// there, otherwise "Zone A". The original "SOIL ZONE A (Precise Node 01)" is too long for the picture.
+function zoneShownName(id) {
+  const key = String(id || "").toUpperCase();
+  const name = String(activeZones.find(z => z.id === key)?.name || "").trim();
+  const original = DEFAULT_ZONES.find(z => z.id === key)?.name;
+  return name && name !== original ? name : `Zone ${key}`;
+}
+// Several zones in words ("Zone A and Zone B"), from ids or from a run's columns as ESP1 writes them ("AB", "A,B").
+function zoneNamesText(ids) {
+  const list = Array.isArray(ids) ? ids : String(ids || "").toUpperCase().match(/[ABC]/g) || [];
+  return columnList([...new Set(list)].map(zoneShownName));
+}
 function columnsUsing(cropKey, stageKey) {
   return activeZones.filter(zone => zone.defaultCrop === cropKey && (stageKey === undefined || zone.defaultStage === stageKey)).map(zone => zone.id);
 }
@@ -3877,6 +4775,24 @@ function cropNumber(value) {
   return hasValue(value) ? String(Number(value)) : "";
 }
 
+// What each number in a crop profile is for (25 Nov 2026, the owner: "add the small i circle, in each nutrient,
+// indicating what's this for. And also with other."). The same words in the table and in the editor.
+const CROP_FIELD_INFO = {
+  stage: ["Stage", "A growth stage of the crop, in order: for example Seedling, Vegetative, Flowering, Fruiting. A column picks one, and its numbers become that column's targets on the card."],
+  n: ["N: nitrogen (ppm)", "For leaves and stems: green, leafy growth. Needed most while the plant is growing leaves (vegetative). Too little: pale or yellow older leaves. On this system it comes mainly from Nutrient A (calcium nitrate)."],
+  p: ["P: phosphorus (ppm)", "For roots, flowers and fruit setting, and the plant's energy. Needed most by young seedlings and at flowering. Too little: slow growth, dark or purplish leaves. Nutrient B (ammonium phosphate) adds it."],
+  k: ["K: potassium (ppm)", "For fruit size and taste, strong stems, water balance and resistance to disease. Needed most at flowering and fruiting. Too little: brown, scorched leaf edges. Nutrient C (potassium nitrate) adds it."],
+  ph: ["pH", "How acidic (under 7) or alkaline (over 7) the soil should be. Most vegetables take up their nutrients best at about pH 6 to 7. The system records pH; it doesn't correct it by itself."],
+  ec: ["EC (mS/cm)", "Electrical conductivity: how much dissolved nutrient the soil should hold. Higher means richer; too high can burn the roots. The column card shows soil EC in µS/cm (1 mS/cm = 1000 µS/cm)."],
+  moisture: ["Moisture (%)", "How wet the soil should be at this stage. It is the Target mark on the column's soil moisture bar. Watering itself starts when the soil is drier than the column's Soil start."],
+  days: ["Days", "How long this stage lasts. A column's Auto stage moves to the next stage after this many days; 0 skips the stage. Leave it blank if you don't know."],
+  notes: ["Notes", "Anything worth remembering for this stage, for example when to transplant or to add a trellis. Shown in the table only."]
+};
+function cropInfoIcon(key) {
+  const [title, text] = CROP_FIELD_INFO[key] || [];
+  return title ? `<button type="button" class="info-icon" aria-haspopup="dialog" aria-expanded="false" aria-label="About ${escapeHtml(title)}" data-info-title="${escapeHtml(title)}" data-info-text="${escapeHtml(text)}" data-help="help-crop-library">i</button>` : "";
+}
+
 function stageTableHtml(crop) {
   const rows = crop.stages.map(s => `
           <tr>
@@ -3886,10 +4802,11 @@ function stageTableHtml(crop) {
             <td>${escapeHtml(cropNumber(s.days))}</td>
             <td class="stage-notes">${escapeHtml(s.notes || "")}</td>
           </tr>`).join("");
+  const head = (key, label) => `<th scope="col"><span class="th-info">${label}${cropInfoIcon(key)}</span></th>`;
   return `
       <div class="table-scroll">
         <table class="stage-table">
-          <thead><tr><th scope="col">Stage</th><th scope="col">N (ppm)</th><th scope="col">P (ppm)</th><th scope="col">K (ppm)</th><th scope="col">pH</th><th scope="col">EC (mS/cm)</th><th scope="col">Moisture (%)</th><th scope="col">Days</th><th scope="col">Notes</th></tr></thead>
+          <thead><tr>${head("stage", "Stage")}${head("n", "N (ppm)")}${head("p", "P (ppm)")}${head("k", "K (ppm)")}${head("ph", "pH")}${head("ec", "EC (mS/cm)")}${head("moisture", "Moisture (%)")}${head("days", "Days")}${head("notes", "Notes")}</tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>`;
@@ -3925,8 +4842,9 @@ function cropCardHtml(crop, showActions) {
 }
 
 function cropEditorHtml(draft) {
+  // Each box with its (i) beside the words (25 Nov 2026); the icon sits in .label-row, never inside the input's click area.
   const number = (field, label, min, max, step) =>
-    `<label>${label}<input data-field="${field}" type="number" min="${min}" max="${max}" step="${step}" inputmode="decimal"></label>`;
+    `<label><span class="label-row">${label}${cropInfoIcon(field)}</span><input data-field="${field}" type="number" min="${min}" max="${max}" step="${step}" inputmode="decimal"></label>`;
   const stages = draft.stages.map((s, index) => `
           <div class="stage-edit" data-stage-index="${index}">
             <div class="stage-edit-head">
@@ -3938,16 +4856,16 @@ function cropEditorHtml(draft) {
               </span>
             </div>
             <div class="stage-fields">
-              <label class="stage-name">Name<input data-field="name" maxlength="30" placeholder="e.g. Seedling"></label>
+              <label class="stage-name"><span class="label-row">Name${cropInfoIcon("stage")}</span><input data-field="name" maxlength="30" placeholder="e.g. Seedling"></label>
               ${number("n", "N (ppm)", 0, 2000, "any")}
               ${number("p", "P (ppm)", 0, 2000, "any")}
               ${number("k", "K (ppm)", 0, 2000, "any")}
               ${number("ph", "pH", 3, 9, "0.1")}
               ${number("ec", "EC (mS/cm)", 0, 20, "0.1")}
               ${number("moisture", "Moisture (%)", 0, 100, "1")}
-              ${number("days", "Days (optional)", 0, 365, "1")}
+              ${number("days", "Days (auto stage; 0 skips)", 0, 365, "1")}
             </div>
-            <label class="stage-notes-field">Notes (optional)<input data-field="notes" maxlength="200" placeholder="e.g. Transplant at 3 to 4 true leaves"></label>
+            <label class="stage-notes-field"><span class="label-row">Notes (optional)${cropInfoIcon("notes")}</span><input data-field="notes" maxlength="200" placeholder="e.g. Transplant at 3 to 4 true leaves"></label>
           </div>`).join("");
   return `
     <form class="crop-form" id="cropForm" novalidate>
@@ -3958,7 +4876,7 @@ function cropEditorHtml(draft) {
       </div>
       <label>Notes (optional)<textarea id="cropNotes" maxlength="300" rows="2" placeholder="e.g. Needs a trellis. Harvest 55 to 60 days after transplanting."></textarea></label>
       <fieldset class="stage-editor">
-        <legend>Growth stages, in order. Each column picks one of these.</legend>
+        <legend>Growth stages, in order. Each column picks one of these. Days is how long a stage lasts: a column's Auto stage needs it on every stage (0 skips a stage).</legend>
         ${stages}
         <button type="button" class="secondary" id="cropAddStage"${draft.stages.length >= MAX_STAGES ? " disabled" : ""}>Add a stage</button>
       </fieldset>
@@ -4241,6 +5159,8 @@ document.getElementById("cropLibrary")?.addEventListener("submit", event => {
  * that lived here was replaced by the system picture shared by both modes (buildSimpleDiagram()). */
 const RIG_RES_LOW_PCT = 18;
 
+/* ---- Thresholds as ESP1 reports them ------------------------------------------------------------------------------------- */
+
 // ESP1 doesn't report its Soil start %, so this is the last value sent from this website (in the commands still
 // listed), or the firmware's default.
 function soilStartPercent() {
@@ -4285,6 +5205,8 @@ function tankReadingText(pct, litres, status) {
   return hasValue(litres) ? `${p} · ${numberText(litres, 1, "L")}` : p;
 }
 
+/* ---- The live dashboard: tanks, lamps, run progress, forced-run form ----------------------------------------------------- */
+
 function updateDashboard() {
   const sensors = liveData.sensors || {};
   const system = liveData.system || {};
@@ -4295,42 +5217,15 @@ function updateDashboard() {
   const rawTank = diagnostics.sensorsRaw?.tank || {};
   setText("reservoirLevel", tankReadingText(sensors.reservoirLevel, sensors.reservoirLiters, rawTank.reservoirStatus));
   setText("mixingLevel", tankReadingText(sensors.mixingLevel, sensors.mixingLiters, rawTank.mixingStatus));
-  setText("flowRate", numberText(sensors.flowRate, 1, "L/min"));
+  // (Reservoir refill, the inlet flow meter's reading, left on 26 Nov 2026: the owner removed that flow sensor.)
   setText("temperature", numberText(sensors.temperature, 1, "°C"));
   setText("humidity", numberText(sensors.humidity, 1, "%"));
   setText("lightLevel", numberText(sensors.lightLevel, 0, "lux"));
   setText("waterPH", numberText(sensors.waterPH, 2));
   setText("waterEC", numberText(sensors.waterEC, 2, "mS/cm"));
-  setText("batteryVoltage", numberText(sensors.batteryVoltage, 2, "V"));
-  setText("batteryPercent", numberText(sensors.batteryPercent, 0, "%"));
-  // batteryCurrent is a magnitude; the signed copy only exists while the main INA226 is the source.
-  setText("batteryCurrent", signedCurrentText(sensors.batteryCurrent, sensors.batteryCurrentSigned));
-  // Watts comes from the diagnostics tree, not sensors -- ESP1 publishes battP there alongside the
-  // low/critical flags. Also shown under Diagnostics > Power; this is the front-page copy.
-  setText("batteryPower", numberText(diagnostics.power?.batteryPower, 1, "W"));
-  setText("powerSource", rawText(system.powerSource));
   setText("liveAge", snapshotAgeText());
-
-  // Solar and secondary battery. One note instead of ten "Not reported" cards on older firmware. On
-  // web v.3 each reading is only left out while its own sensor isn't answering, so it reads Unavailable.
-  const oldFirmware = Boolean(liveData.system) && !isV3Firmware();
-  const powerGrid = document.getElementById("powerGrid");
-  if (powerGrid) powerGrid.hidden = oldFirmware;
-  const powerGridNote = document.getElementById("powerGridNote");
-  if (powerGridNote) powerGridNote.hidden = !oldFirmware;
-  setText("solarVoltage", numberText(sensors.solarVoltage, 2, "V"));
-  setText("solarCurrent", numberText(sensors.solarCurrent, 2, "A"));
-  setText("solarPower", numberText(sensors.solarPower, 1, "W"));
-  setText("solarEnergyToday", numberText(sensors.solarEnergyTodayWh, 0, "Wh"));
-  setText("boardSupply", boardSupplyText());
-  setText("secondaryBatteryVoltage", numberText(sensors.secondaryBatteryVoltage, 2, "V"));
-  setText("secondaryBatteryPercent", numberText(sensors.secondaryBatteryPercent, 0, "%"));
-  // ESP1 publishes this one signed only (+ = discharging), so the size comes from it as well. Passed as it
-  // was, a charging pack read "-0.50 A charging".
-  const secondaryAmps = sensors.secondaryBatteryCurrent;
-  setText("secondaryBatteryCurrent", signedCurrentText(hasValue(secondaryAmps) ? Math.abs(Number(secondaryAmps)) : secondaryAmps, secondaryAmps));
-  setText("secondaryBatteryPower", numberText(sensors.secondaryBatteryPower, 1, "W"));
-  setText("secondaryBatteryStatus", booleanText(sensors.secondaryBatteryLow, "Low", "OK"));
+  // The battery and solar readings (main battery, solar, second battery) left the page on 25 Nov 2026: the owner,
+  // "remove the solar reading and battery reading ... maybe the sensors may not be installed".
   syncForceColumnOptions();
   syncPulseTargetOptions();
 
@@ -4340,18 +5235,20 @@ function updateDashboard() {
 
   // Pump lamps. A stale snapshot must never be drawn as a live "ON" -- if ESP1 has gone quiet we
   // do not know what the pumps are doing, and "OFF" is the only claim the page can defend.
-  setPumpLamp("transferPumpStatus", fresh && Boolean(actuators.transferRunning), fresh);
-  setPumpLamp("boosterPumpStatus", fresh && Boolean(actuators.boosterRunning), fresh);
+  setAcPumpLamp("transferPumpStatus", "TRANSFER", Boolean(actuators.transferRunning), fresh);
+  setAcPumpLamp("boosterPumpStatus", "BOOSTER", Boolean(actuators.boosterRunning), fresh);
   setPumpLamp("mixerPumpStatus", fresh && Boolean(actuators.mixerRunning), fresh);
   // The column editor offers several watering times a day only to firmware that has them, and the first snapshot
   // usually lands after the cards are built.
   // The same for the Operation and day plan, from ESP1 from 18 Nov 2026.
-  if (multiRunSupported() !== zoneCardsMultiRun || planSupported() !== zoneCardsPlan) renderZonesUI();
+  // And the default watering times ESP1 reports (30 Nov 2026), which the editors name; not while an editor is open (a
+  // rebuild would throw its unsaved changes away, and opening or closing one rebuilds the cards anyway).
+  if (multiRunSupported() !== zoneCardsMultiRun || planSupported() !== zoneCardsPlan ||
+      (defaultWindowsKey() !== zoneCardsDefaults && !Object.keys(zoneDrafts).length)) renderZonesUI();
   updateZoneReadings();
 
   renderDiagnostics();
   renderRawSensors();
-  renderFlowMeters();
   renderExercise();
   renderManualHold();
   updateFaultBanner();
@@ -4361,6 +5258,7 @@ function updateDashboard() {
   updateSystemTab();
   syncControlAvailability();
   renderSimpleDashboard();               // Simple mode's dashboard, from the same report
+  renderAcWaits();                       // "The motor is now running." as soon as the report says so (25 Nov 2026)
 }
 
 // On an old report the lamps say UNKNOWN, never OFF (18 Nov 2026): a stale snapshot must not read as "definitely idle".
@@ -4368,10 +5266,15 @@ function setPumpLamp(id, on, fresh = true) {
   if (!fresh && liveData.meta?.updatedAt) { setDeviceStatus(id, "UNKNOWN", "off"); return; }
   setDeviceStatus(id, on ? "ON" : "OFF", on ? "active" : "off");
 }
-
-function boardSupplyText() {
-  const supply = liveData.system?.boardSupply;
-  return supply === "secondary" ? "Secondary battery" : supply === "main" ? "Main battery" : "Unavailable";
+// The transfer and booster lamps (25 Nov 2026): with ESP1's report of the motor itself (acPumpNow()), STARTING while the
+// step has begun and the selector and inverter are still coming on, ON only once ESP2 really powers it (a test or an
+// exercise counts). Older firmware: the step's flag, as before.
+function setAcPumpLamp(id, kind, stepOn, fresh) {
+  const now = fresh ? acPumpNow() : null;
+  if (now === null) { setPumpLamp(id, fresh && stepOn, fresh); return; }
+  if (now === kind) setDeviceStatus(id, "ON", "active");
+  else if (stepOn) setDeviceStatus(id, "STARTING", "warn");
+  else setDeviceStatus(id, "OFF", "off");
 }
 
 // ESP1 only waters the enabled columns in a request: "AB" with B disabled sends the full volume to A
@@ -4439,7 +5342,7 @@ function syncPulseTargetOptions() {
     const column = /^col([ABC])$/.exec(option.value)?.[1];
     if (!column) return;
     if (option.dataset.label === undefined) option.dataset.label = option.textContent;
-    const label = `${option.dataset.label}${forceColumnsDisabled(column) ? " (disabled on ESP1)" : ""}`;
+    const label = `${option.dataset.label}${forceColumnsDisabled(column) ? " (switched off)" : ""}`;
     if (option.textContent !== label) option.textContent = label;
   });
 }
@@ -4484,21 +5387,59 @@ function updateRunProgress(run) {
   setText("runDoseProgress", doseText || "Unavailable");
 }
 
+/* ---- Diagnostics: groups, health summary, link health -------------------------------------------------------------------- */
+
+/* The cards (26 Nov 2026, the owner: "improve the UI of Manual/test, System and Diagnostics"): an icon for what each card is
+ * about, every value coloured by what it means (fine, a problem, worth a look, or not reported), and a dot on the card for
+ * the worst of its values. Only exact words are judged, so a value is never coloured by a guess. */
+const DIAG_ICONS = {
+  "ESP1's report": "si-pulse", "Wi-Fi": "si-wifi", "Link to this website (Firebase)": "si-cloud", "ThingSpeak graphs": "si-pulse",
+  "Log upload": "si-calendar", "Runs and faults": "si-alert", "ESP2 (pumps and valves)": "si-chip", "Nano (sensors)": "si-chip",
+  "Clock and SD card": "si-clock", "Battery switching": "si-battery", "SMS modem (GSM)": "si-mail", "Pumps and tests": "si-tools"
+};
+function diagnosticIcon(title) {
+  if (DIAG_ICONS[title]) return DIAG_ICONS[title];
+  if (/^Calibration/i.test(title)) return "si-beaker";
+  if (/NPK|soil/i.test(title)) return "si-sprout";
+  if (/tank/i.test(title)) return "si-tank";
+  if (/light/i.test(title)) return "si-sun";
+  if (/environment|air/i.test(title)) return "si-thermo";
+  return "si-info";
+}
+const DIAG_GOOD = new Set(["OK", "Connected", "Enabled", "Configured", "Yes", "Valid", "Ready", "Registered", "Current", "Not needed", "Available", "None"]);
+const DIAG_BAD = new Set(["Failed", "Lost", "Not OK", "Invalid", "Disconnected", "Not ready", "Not registered", "No signal", "Stale or unavailable", "Denied", "STALE"]);
+const DIAG_WARN = new Set(["Disabled", "Locked", "In progress"]);
+function diagnosticTone(value) {
+  const text = String(value).trim();
+  if (DIAG_BAD.has(text) || /^(Latched|Needed:)/.test(text)) return "bad";
+  if (DIAG_WARN.has(text)) return "warn";
+  if (DIAG_GOOD.has(text)) return "good";
+  if (/^(Unavailable|Not reported|Not attempted|Not configured|No completed upload|never)\b/.test(text)) return "muted";
+  return "";
+}
+const DIAG_RANK = { bad: 3, warn: 2, good: 1 };
+
 function diagnosticGroup(title, rows) {
   const card = document.createElement("article");
   card.className = "diagnostic-card";
   const heading = document.createElement("h3");
-  heading.textContent = title;
+  heading.innerHTML = `<svg class="si" aria-hidden="true"><use href="#${diagnosticIcon(title)}"/></svg><span></span><span class="diag-dot" aria-hidden="true"></span>`;
+  heading.querySelector("span").textContent = title;
   card.appendChild(heading);
   const list = document.createElement("dl");
+  let worst = "";
   rows.forEach(([label, value]) => {
     const term = document.createElement("dt");
     const description = document.createElement("dd");
     term.textContent = label;
     description.textContent = rawText(value);
+    const tone = diagnosticTone(description.textContent);
+    if (tone) description.className = `dv-${tone}`;
+    if ((DIAG_RANK[tone] || 0) > (DIAG_RANK[worst] || 0)) worst = tone;
     list.append(term, description);
   });
   card.appendChild(list);
+  if (worst) card.dataset.tone = worst;
   return card;
 }
 
@@ -4547,7 +5488,7 @@ function calibrationGroups(c) {
     ["Calibration: pumps (set on the LCD)", [["Transfer pump", line(r.transferLpm, r.transferStartL)], ["Booster pump", line(r.boosterLpm, r.boosterStartL)],
       ["Nutrient A pump", nut(0)], ["Nutrient B pump", nut(1)], ["Nutrient C pump", nut(2)]]],
     ["Calibration: flow meters (pulses per litre)", [["Nutrient A", num(k.nutA, 0)], ["Nutrient B", num(k.nutB, 0)], ["Nutrient C", num(k.nutC, 0)],
-      ["Nutrient D", num(k.nutD, 0)], ["pH up", num(k.phUp, 0)], ["pH down", num(k.phDn, 0)], ["Reservoir refill scale", num(k.reservoirScale, 3)]]],
+      ["Nutrient D", num(k.nutD, 0)], ["pH up", num(k.phUp, 0)], ["pH down", num(k.phDn, 0)]]],
     ["Calibration: tanks and probes", [["Reservoir sensor, empty / full", `${num(t.resEmptyCm, 1, "cm")} / ${num(t.resFullCm, 1, "cm")}`],
       ["Mixing tank sensor, empty / full", `${num(t.mixEmptyCm, 1, "cm")} / ${num(t.mixFullCm, 1, "cm")}`],
       ["pH probe (slope, offset)", `${num(p.phM, 6)}, ${num(p.phB, 3)}`], ["EC probe (slope, offset)", `${num(p.ecM, 6)}, ${num(p.ecB, 3)}`],
@@ -4563,11 +5504,13 @@ function healthItems() {
   const add = (tone, text) => items.push({ tone, text });
   const f = d.fault || {};
   const state = liveData.system?.state || "";
-  if (!deviceIsFresh()) add("bad", `ESP1 isn't reporting: ${snapshotAgeText().toLowerCase()}. Everything below is from that report.`);
+  if (!deviceIsFresh()) add(esp1Online() ? "warn" : "bad", esp1Online()
+    ? `ESP1 is connected, but its full report is late: ${snapshotAgeText().toLowerCase()}. Everything below is from that report.`
+    : `ESP1 isn't connected: ${snapshotAgeText().toLowerCase()}. Everything below is from that report.`);
   if (f.held) add("bad", `A fault is held and waiting for a decision: ${rawText(heldFaultCode || f.code, "see the banner")}. Use the banner at the top of the page.`);
   else if (state === "EMERGENCY_STOP") add("bad", "The emergency stop is on. Use Return to normal in the banner when it is safe.");
   if (actuationsAreOff()) add("warn", "Pumps and valves are switched off (actuations disabled), so nothing runs, not even the schedule.");
-  if (rigLocked()) add("warn", "The rig is locked: this website's controls and the rig's screen buttons are off. Automatic watering carries on.");
+  if (rigLocked()) add("warn", "The system is locked: this website's controls and the system's screen buttons are off. Automatic watering carries on.");
   if (d.esp2?.communicationLost) add("bad", "ESP1 has lost contact with ESP2, the pump and valve board. It is trying to bring it back.");
   const nanoStale = hasValue(d.nano?.lastSampleAgeMs) && ageFlag(d.nano.lastSampleAgeMs) !== "ok";
   if (nanoStale) add("bad", `No sensor readings from the Nano for ${formatAge(d.nano.lastSampleAgeMs)}. Watering decisions need them.`);
@@ -4577,9 +5520,7 @@ function healthItems() {
   }
   if (d.peripherals?.rtcOk === false) add("bad", "The clock (RTC) isn't working, so the watering times can't be trusted. Check it on the System tab.");
   if (d.peripherals?.sdOk === false) add("warn", "The SD card isn't working, so ESP1 can't keep its daily log.");
-  if (d.peripherals?.batterySensorOk === false) add("warn", "The battery sensor isn't answering, so the battery readings are missing.");
-  if (d.power?.batteryCritical) add("bad", "The battery is critically low.");
-  else if (d.power?.batteryLow) add("warn", "The battery is low.");
+  // (The battery sensor and battery level lines left on 25 Nov 2026, with the battery readings.)
   if (liveData.system?.battSwitchFault === true) add("warn", "A battery switch fault is latched, so the inverter can't be used. Clear it on the System tab after checking the hold-up.");
   // ESP1 from 18 Nov 2026: the tank check, and how often it has started today.
   if (d.tankCheck?.needed === true) add("bad", "The mixing tank must be checked: ESP1 starts no scheduled run until someone confirms it. Use the banner at the top of the page.");
@@ -4612,10 +5553,13 @@ function renderHealthSummary() {
     list.innerHTML = '<li class="muted">Waiting for ESP1\'s report.</li>';
     return;
   }
+  // An icon for each line (26 Nov 2026), so the worst reads at a glance; the words still say it all.
+  const icons = { bad: "si-stop", warn: "si-alert", ok: "si-check" };
   items.forEach(({ tone, text }) => {
     const li = document.createElement("li");
     if (tone) li.className = tone;
-    li.textContent = text;
+    li.innerHTML = `<svg class="si" aria-hidden="true"><use href="#${icons[tone] || "si-info"}"/></svg><span></span>`;
+    li.querySelector("span").textContent = text;
     list.appendChild(li);
   });
 }
@@ -4643,15 +5587,39 @@ function linkHealthRows(fb) {
     ["Reports since start", attempts > 0 ? `${attempts - failures} of ${attempts} sent${failedPct}` : "None yet"],
     ["New connections since start", hasValue(fb.handshakes) ? String(fb.handshakes) : "Unavailable"],
     // Free memory: since web v.4 of 18 Nov 2026 h the memory text and buffers can use (ESP1 needs ~24 KB, with one 17 KB
-    // block, to open a connection). Before it the figure included ~40 KB of code memory: "largest block" read 40 KB always.
+    // block, to open a connection; with the "link fix" of 20 Nov 2026 only ~16 KB, its two big buffers being reserved at
+    // start). Before 18 Nov h the figure included ~40 KB of code memory: "largest block" read 40 KB always.
     ["Free memory", hasValue(fb.freeHeap) ? `${kb(fb.freeHeap)}${hasValue(fb.maxAllocHeap) ? `, largest block ${kb(fb.maxAllocHeap)}` : ""}${hasValue(fb.tlsSkips) ? "" : " (counts code memory on this firmware)"}` : "Unavailable"],
     // Recovery (web v.4 of 18 Nov 2026 e): ESP1 starts a fresh connection after failed reports, and rejoins Wi-Fi after more.
     ...(hasValue(fb.linkResets) ? [["Recoveries since start",
       `${fb.linkResets} fresh connection${Number(fb.linkResets) === 1 ? "" : "s"}, ${fb.wifiRejoins || 0} Wi-Fi rejoin${Number(fb.wifiRejoins) === 1 ? "" : "s"}`]] : []),
     // 18 Nov 2026 h: connections not tried because memory was short, and reports whose text was cleaned of noise bytes.
     ...(hasValue(fb.tlsSkips) ? [["Waited for memory", `${fb.tlsSkips} connection${Number(fb.tlsSkips) === 1 ? "" : "s"}`]] : []),
-    ...(Number(fb.textFixes) > 0 ? [["Reports with noise cleaned", String(fb.textFixes)]] : [])
+    // 20 Nov 2026 (ESP1 "link fix"): reports that were due but had to wait, the connection memory ESP1 now reserves at
+    // start (the two ~16.7 KB buffers every secure connection needs), and how much of its network task's stack never got used.
+    ...(hasValue(fb.reportWaits) ? [["Reports that waited", `${fb.reportWaits} (memory, sign-in or Wi-Fi)`]] : []),
+    ...(fb.tlsPool && typeof fb.tlsPool === "object" ? [["Connection memory", tlsPoolText(fb.tlsPool)]] : []),
+    ...(hasValue(fb.netStackFree) ? [["Network task stack", `${kb(fb.netStackFree)} never used`]] : []),
+    ...(Number(fb.textFixes) > 0 ? [["Reports with noise cleaned", String(fb.textFixes)]] : []),
+    // 2 Dec 2026 (ESP1 "link fix 2"): 401s the database RULES caused, and whether ESP1 reads the four small nodes
+    // (Refresh, Upload from the rig, Manual/Test, the hold buttons) in one request or one each.
+    ...(Number(fb.denied) > 0 ? [["Refused by the database rules",
+      `${fb.denied} request${Number(fb.denied) === 1 ? "" : "s"}: publish firebase-rules.json again`]] : []),
+    ...(hasValue(fb.smallReads) ? [["Small reads", fb.smallReads === "one"
+      ? "One request (3 s while this page is open, 6 s otherwise)"
+      : "Four requests (the rule for one isn't published yet)"]] : [])
   ];
+}
+
+// ESP1's TLS buffer pool (firmware "link fix", 20 Nov 2026): slots reserved at start, buffers served (two per connection),
+// and buffers it could not serve (a second connection at the same time; the free memory served those).
+function tlsPoolText(pool) {
+  if (Number(pool.slots || 0) < 2) return "Not reserved at this start: new connections need free memory, as before";
+  const connections = Math.floor(Number(pool.hits || 0) / 2);
+  const missed = Number(pool.misses || 0);
+  const size = Math.round(Number(pool.slotBytes || 16973) / 1024);
+  return `Reserved at start (2 × ${size} KB), used by ${connections} connection${connections === 1 ? "" : "s"}` +
+    (missed ? `; ${missed} buffer${missed === 1 ? "" : "s"} came from free memory` : "");
 }
 
 function renderDiagnostics() {
@@ -4663,18 +5631,32 @@ function renderDiagnostics() {
   const current = deviceIsFresh();
   const diagnosticsAvailable = Object.keys(d).length > 0;
   const groups = [
-    ["ESP1's report", [["Report", current ? "Current" : "Stale or unavailable"], ["Received", snapshotAgeText()], ["ESP1 state", liveData.system?.state || "Unavailable"], ["Firmware", !liveData.system ? "Unavailable" : liveData.system.firmware ? String(liveData.system.firmware) : isV3Firmware() ? "web v.3 (or web v.4 before 17 Nov)" : "Older than web v.3"], ["Report size", liveData.meta?.docUsed ? `${liveData.meta.docUsed} / ${liveData.meta.docCapacity} B` : "Unavailable"], ["Last start", bootText()], ["Starts today", hasValue(liveData.system?.bootsToday) ? String(liveData.system.bootsToday) : "Not reported by this firmware"]]],
+    ["ESP1's report", [["Report", current ? "Current" : "Stale or unavailable"], ["Received", snapshotAgeText()], ["ESP1 state", liveData.system?.state || "Unavailable"], ["Firmware", !liveData.system ? "Unavailable" : liveData.system.firmware ? String(liveData.system.firmware) : isV3Firmware() ? "web v.3 (or web v.4 before 17 Nov)" : "Older than web v.3"], ["This website", SITE_RELEASE], ["Report size", liveData.meta?.docUsed ? `${liveData.meta.docUsed} / ${liveData.meta.docCapacity} B` : "Unavailable"], ["Last start", bootText()], ["Starts today", hasValue(liveData.system?.bootsToday) ? String(liveData.system.bootsToday) : "Not reported by this firmware"]]],
     ["Wi-Fi", [["Wi-Fi enabled", booleanText(d.network?.wifiEnabled, "Enabled", "Disabled")], ["Wi-Fi link", booleanText(d.network?.wifiConnected, "Connected", "Disconnected")], ["Signal strength", hasValue(d.network?.wifiRssi) ? `${d.network.wifiRssi} dBm${wifiQualityText(d.network.wifiRssi)}` : "Unavailable"]]],
     ["Link to this website (Firebase)", [["Enabled", booleanText(d.firebase?.enabled, "Enabled", "Disabled")], ["RTDB URL", booleanText(d.firebase?.urlConfigured, "Configured", "Not configured")], ["Device account", booleanText(d.firebase?.deviceCredentialsConfigured, "Configured", "Not configured")], ["Signed in", booleanText(d.firebase?.signedIn, "Yes", "No")], ["Last upload", Number(d.firebase?.attempts || 0) > 0 ? booleanText(d.firebase?.lastUploadOk, "OK", "Failed") : "Not attempted"], ["Last HTTP", Number(d.firebase?.attempts || 0) > 0 ? rawText(d.firebase?.lastHttp) : "Not attempted"], ["TLS validation", booleanText(d.firebase?.tlsValidationEnabled, "Enabled", "Disabled")], ["Last auth issue", rawText(d.firebase?.lastAuthError, "None")], ...linkHealthRows(d.firebase)]],
     ["ThingSpeak graphs", [["Configured", booleanText(d.thingspeak?.configured, "Configured", "Not configured")], ["Last upload", d.thingspeak?.attempted ? booleanText(d.thingspeak?.lastUploadOk, "OK", "Failed") : "Not attempted"]]],
     ["Log upload", [["Goes to", d.logUpload?.target === "firebase" ? "Firebase (SD card logs, below)" : d.logUpload?.target === "supabase" || (!d.logUpload && d.supabase?.configured) ? "Supabase" : "Not configured"], ["Upload", booleanText(d.logUpload ? d.logUpload.busy : d.supabase?.uploadBusy, "In progress", "Idle")], ["Last uploaded day", Number(d.logUpload?.lastUploadedDay || d.supabase?.lastUploadedDay || 0) > 0 ? rawText(d.logUpload?.lastUploadedDay || d.supabase?.lastUploadedDay) : "No completed upload"]]],
-    ["Runs and faults", [["Work order", booleanText(d.system?.workOrderActive, "Active", "Inactive")], ["Run waiting to start", booleanText(d.system?.pendingRun, "Yes", "No")], ["Last fault", rawText(d.system?.lastFault === "none" ? "" : d.system?.lastFault, "None") + (explainFaultCode(d.system?.lastFault) ? ` — ${explainFaultCode(d.system?.lastFault)}` : "")], ["Fault time", rigTimeText(rawText(d.system?.lastFaultTime, "None"))], ["Rig lock", booleanText(d.system?.lcdLocked, "Locked", "Unlocked")], ["Tank check", !d.tankCheck ? "Not reported by this firmware" : d.tankCheck.needed ? "Needed: scheduled runs wait" : "Not needed"]]],
+    ["Runs and faults", [["Work order", booleanText(d.system?.workOrderActive, "Active", "Inactive")], ["Run waiting to start", booleanText(d.system?.pendingRun, "Yes", "No")], ["Last fault", rawText(d.system?.lastFault === "none" ? "" : d.system?.lastFault, "None") + (explainFaultCode(d.system?.lastFault) ? ` — ${explainFaultCode(d.system?.lastFault)}` : "")], ["Fault time", rigTimeText(rawText(d.system?.lastFaultTime, "None"))], ["System lock", booleanText(d.system?.lcdLocked, "Locked", "Unlocked")], ["Tank check", !d.tankCheck ? "Not reported by this firmware" : d.tankCheck.needed ? "Needed: scheduled runs wait" : "Not needed"]]],
+    // 2 Dec 2026. The rig's other two boards. ESP1 now keeps ESP2 powered instead of cutting it between
+    // waterings, and it can hardware-reset either board on its own; these three rows are how you see that from
+    // here. "None" is the healthy reading for both reset counts -- a number means a board had to be reset, so
+    // the reason is worth finding in the rig's log, not ignoring.
+    ["The rig's other boards", [
+      ["Actuator board power", !hasValue(d.system?.esp2AlwaysOn) ? "Not reported by this firmware"
+        : d.system.esp2AlwaysOn ? "Always on" : "Switched off while idle (firmware before 2 Dec 2026)"],
+      ["Sensor board resets today", !hasValue(d.system?.nanoHwResets) ? "Not reported by this firmware"
+        : Number(d.system.nanoHwResets) === 0 ? "None"
+        : `${d.system.nanoHwResets} by the reset line — check the rig's log`],
+      ["Actuator board resets since start", !hasValue(d.system?.esp2EnResets) ? "Not reported by this firmware"
+        : Number(d.system.esp2EnResets) === 0 ? "None"
+        : `${d.system.esp2EnResets} — check the rig's log`]]],
     ["ESP2 (pumps and valves)", [["Available", booleanText(d.esp2?.available, "Available", "Unavailable")], ["Power", booleanText(d.esp2?.powered, "On", "Off")], ["Communication", booleanText(d.esp2?.communicationLost, "Lost", "OK")], ["Last reply", agoText(d.esp2?.lastResponseAgeMs)]]],
     ["Nano (sensors)", [["Last reading", agoText(d.nano?.lastSampleAgeMs)], ["Air", booleanText(d.nano?.environmentValid, "Valid", "Invalid")], ["Tank", booleanText(d.nano?.tankValid, "Valid", "Invalid")], ["Light", booleanText(d.nano?.lightValid, "Valid", "Invalid")]]],
-    ["Clock, SD card and power sensors", [["RTC", booleanText(d.peripherals?.rtcOk, "OK", "Not OK")], ["SD card", booleanText(d.peripherals?.sdOk, "OK", "Not OK")], ["Battery sensor", booleanText(d.peripherals?.batterySensorOk, "OK", "Not OK")], ["Main battery INA226", v3Only(booleanText(d.peripherals?.mainInaOk, "In use", "Not in use"))], ["ACS758 fallback", v3Only(booleanText(d.peripherals?.batteryAdsOk, "OK", "Not OK"))], ["Solar INA226", v3Only(booleanText(d.peripherals?.solarSensorOk, "OK", "Not answering"))], ["Secondary INA226", v3Only(booleanText(d.peripherals?.secondaryBatterySensorOk, "OK", "Not answering"))]]],
-    ["Battery switching", [["Boards powered from", v3Only(boardSupplyText())], ["Switching", v3Only(booleanText(liveData.system?.secondaryBattSwitching, "On", "Off in this firmware"))], ["Switch fault", v3Only(booleanText(liveData.system?.battSwitchFault, "Latched: inverter use blocked", "None"))], ["Reset strikes", v3Only(rawText(liveData.system?.battSwitchStrikes))], ["Backup mode", v3Only(booleanText(liveData.system?.backupEnabled, "On", "Off in this firmware"))], ["Backup state", v3Only(rawText(liveData.system?.backupState))]]],
+    // 25 Nov 2026: the battery and solar sensors (and the Battery group) are left out, as on the dashboard; the owner says
+    // they may not be installed. The battery switch fault stays: a latched one blocks the AC pumps.
+    ["Clock and SD card", [["RTC", booleanText(d.peripherals?.rtcOk, "OK", "Not OK")], ["SD card", booleanText(d.peripherals?.sdOk, "OK", "Not OK")]]],
+    ["Battery switching", [["Switching", v3Only(booleanText(liveData.system?.secondaryBattSwitching, "On", "Off in this firmware"))], ["Switch fault", v3Only(booleanText(liveData.system?.battSwitchFault, "Latched: AC pumps blocked", "None"))], ["Reset strikes", v3Only(rawText(liveData.system?.battSwitchStrikes))], ["Backup mode", v3Only(booleanText(liveData.system?.backupEnabled, "On", "Off in this firmware"))], ["Backup state", v3Only(rawText(liveData.system?.backupState))]]],
     ["SMS modem (GSM)", [["SIM", booleanText(d.gsm?.simReady, "Ready", "Not ready")], ["Network", booleanText(d.gsm?.networkRegistered, "Registered", "Not registered")], ["Signal", gsmSignalText(d.gsm?.rssi)], ["Registration", GSM_REGISTRATION_TEXT[d.gsm?.creg] ?? rawText(d.gsm?.creg)], ["Last checked", agoText(d.gsm?.lastHealthAgeMs)]]],
-    ["Battery", [["Battery low", booleanText(d.power?.batteryLow, "Yes", "No")], ["Battery critical", booleanText(d.power?.batteryCritical, "Yes", "No")], ["Current", numberText(d.power?.batteryCurrent, 2, "A")], ["Power", numberText(d.power?.batteryPower, 1, "W")]]],
     ["Pumps and tests", [["Relay feedback", d.actuator?.relayFeedback === "notReported" ? "Not reported by ESP1" : rawText(d.actuator?.relayFeedback)], ["Work order", booleanText(d.actuator?.workOrderActive, "Active", "Inactive")], ["Pump test", booleanText(d.actuator?.pumpTestActive, "Active", "Inactive")], ["Pump under test", rawText(d.actuator?.pumpUnderTest)]]]
   ];
   if (!diagnosticsAvailable) {
@@ -4718,6 +5700,8 @@ function renderDiagnostics() {
   });
 }
 
+/* ---- Command status: history, ESP1's replies explained, withdraw --------------------------------------------------------- */
+
 function commandStatusTone(status) {
   const normalized = String(status || "").toLowerCase();
   if (normalized === "completed") return "completed";
@@ -4746,7 +5730,7 @@ function explainNotSafelyIdle() {
   if (Boolean(d.system?.workOrderActive) || Boolean(d.system?.pendingRun)) return "a run is already in progress";
   if (actuationsAreOff()) return "actuations are currently disabled";
   if (state && state !== "IDLE_STATE") return `the controller is not idle (reported state: ${state})`;
-  return "a condition this dashboard cannot see directly (possibly a pump test running, the LCD menu open, or another session's Manual/Test hold) — check the Diagnostics tab or the LCD";
+  return "a condition this dashboard cannot see directly (possibly a pump test running, the LCD menu open, or another session's Manual/Test hold) — check the LCD, or ask an operator to check Diagnostics";
 }
 
 // New-F2 (audit): the 8 short codes forceTick() can pass to forceAbort() (ESP1/src/main.cpp, both
@@ -4812,24 +5796,24 @@ function commandDetailText(command, fallback) {
   let text = explainCommandDetail(rawText(command.detail, fallback));
   // ESP1 from before 5 Nov 2026 has no LCD_LOCK, so it gives every unknown command the same refusal.
   if (command.type === "LCD_LOCK" && /^not a remotely safe control/.test(text)) {
-    return "this ESP1 firmware can't lock the rig from the website yet: it needs the update from 5 Nov 2026. Settings > Lock Screen on the LCD still works";
+    return "this ESP1 firmware can't lock the system from the website yet: it needs the update from 5 Nov 2026. Settings > Lock Screen on the LCD still works";
   }
   if (command.type === "LCD_LOCK" && /^someone is using the LCD menu/.test(text)) {
-    return "someone at the rig is using the LCD's menus, so ESP1 won't lock it now. Try again once they have finished";
+    return "someone at the system is using the LCD's menus, so ESP1 won't lock it now. Try again once they have finished";
   }
   // AC voltage limits, added to ESP1 and ESP2 on 14 Nov 2026: older ESP1 gives every unknown command this refusal.
   if (command.type === "SET_AC_VOLT" && /^not a remotely safe control/.test(text)) {
     return "this ESP1 firmware doesn't have the AC voltage limits yet: ESP1 and ESP2 need the update from 14 Nov 2026";
   }
   if (command.type === "SET_AC_VOLT" && /^being edited on the LCD/.test(text)) {
-    return "someone at the rig has Settings > AC Voltage open on the LCD, so ESP1 left it alone. Try again once they have finished";
+    return "someone at the system has Settings > AC Voltage open on the LCD, so ESP1 left it alone. Try again once they have finished";
   }
   // AC current limits from the website, added to ESP1 on 16 Nov 2026 (the LCD has had them since 15 Nov).
   if (command.type === "SET_AC_AMP" && /^not a remotely safe control/.test(text)) {
     return "this ESP1 firmware can't take the AC current limits from the website yet: ESP1 needs the update from 16 Nov 2026. Settings > AC Current on the LCD still works";
   }
   if (command.type === "SET_AC_AMP" && /^being edited on the LCD/.test(text)) {
-    return "someone at the rig has Settings > AC Current open on the LCD, so ESP1 left it alone. Try again once they have finished";
+    return "someone at the system has Settings > AC Current open on the LCD, so ESP1 left it alone. Try again once they have finished";
   }
   // The pump selector (servoL / servoR). ESP1, ESP2 and the Nano have it from 15 Nov 2026. ESP1 of 15 Nov answers a
   // move in more than the 47 characters it can send, so the side's name arrives cut off: put it back from the request.
@@ -4867,6 +5851,8 @@ function latestCommandOfType(type) {
 
 // ESP1 picks up one queued row every 3 s, so one still sitting here after this long isn't being read.
 const QUEUED_WARNING_MS = 30000;
+// A row "accepted" (a run or test started) with no final answer after this long never got one (23 Nov 2026).
+const UNFINISHED_ACCEPTED_MS = 60 * 60 * 1000;
 // The stops can't be withdrawn, and the rules refuse it too, so one approved user cannot quietly withdraw
 // another's emergency stop. They are only sent while ESP1 is reporting (stopOfflineReason(), 6 Nov 2026).
 const NOT_WITHDRAWABLE = new Set(["EMERGENCY_STOP", "DISABLE_ACTUATIONS", "CANCEL_FORCE"]);
@@ -4889,8 +5875,13 @@ function renderCommandHistory() {
     const name = document.createElement("strong");
     const badge = document.createElement("span");
     name.textContent = rawText(command.type, "Unknown command").replaceAll("_", " ");
-    badge.className = `command-badge ${commandStatusTone(command.status)}`;
-    badge.textContent = rawText(command.status, "unknown");
+    // A row ESP1 picked up but never finished (it restarted in between) is said so, not shown "pending" for good
+    // (23 Nov 2026: rows from August were still "accepted"). "accepted" means started: a run or test, so an hour.
+    const lastWord = Number(command.updatedAt || command.requestedAt || 0);
+    const unfinished = (command.status === "received" && !commandStillPending(command))
+      || (command.status === "accepted" && serverNow() - lastWord > UNFINISHED_ACCEPTED_MS);
+    badge.className = `command-badge ${unfinished ? "" : commandStatusTone(command.status)}`;
+    badge.textContent = unfinished ? "no final answer" : rawText(command.status, "unknown");
     const queued = command.status === "queued";
     const withdrawable = queued && !NOT_WITHDRAWABLE.has(command.type) && canWithdrawType(command.type);
     const right = document.createElement("span");
@@ -4910,6 +5901,9 @@ function renderCommandHistory() {
     const queuedForMs = serverNow() - Number(command.requestedAt || 0);
     if (queued && queuedForMs > QUEUED_WARNING_MS) {
       detailText = `ESP1 hasn't picked this up for ${formatAge(queuedForMs)}. It will still run when ESP1 next reads it${withdrawable ? ", unless you withdraw it" : ""}.`;
+    }
+    if (unfinished) {
+      detailText = `ESP1 last said "${command.status}${command.detail ? `: ${commandDetailText(command, "")}` : ""}" and never sent a final answer (it restarted or lost its link). The system's SD log has what happened.`;
     }
     detail.textContent = `${formatTimestamp(command.requestedAt)} — ${detailText}`;
     row.append(top, detail);
@@ -4973,7 +5967,7 @@ const HELD_CLEAR_TEXT = {
   cancelled:       { text: "The run was cancelled.", tone: "" },
   // ESP1 records this on every emergency stop, held fault or not, and "held" may never have applied.
   estop:           { text: "The emergency stop has ended. ESP1 re-checks ESP2 before returning to normal.", tone: "" },
-  auto_cancelled:  { text: "The rig gave up retrying and auto-cancelled the run after repeated identical faults — this was not a successful recovery.", tone: "error" },
+  auto_cancelled:  { text: "The system gave up retrying and auto-cancelled the run after repeated identical faults — this was not a successful recovery.", tone: "error" },
   esp2_restarted:  { text: "ESP2 appears to have restarted rather than confirming the resume — the paused run may not have continued as expected.", tone: "error" }
 };
 
@@ -5171,7 +6165,7 @@ const FAULT_INFO = {
   RESUME_NO_REPLY:      ["No answer to your resume", "Still on hold. Check link, try again"],
   WO_OVERSIZE:          ["Run command too long, not sent", "Run skipped. Check column settings"],
   FORCE_ABORT:          ["Manual run cancelled", ""],
-  MANUAL_REVOKED:       ["Website control ended", "The operator at the rig took over"],
+  MANUAL_REVOKED:       ["Website control ended", "The operator at the system took over"],
   SENSOR_FAIL:          ["Sensor not working", "Check its wiring"],
   SOIL_MISSING:         ["Soil moisture reading missing", "Check that column's soil probes"],
   NPK_FAULT:            ["NPK sensor not reading", "Watering only. Check NPK sensor"],
@@ -5198,9 +6192,9 @@ const TANK_CHECK_WHY = {
 function tankCheckBlockReason() {
   if (!hasControlAccess()) return "Confirming needs control access. Ask an operator, or send SMS TANKCHECK,OK from the owner's phone.";
   if (!firebaseConnected) return "This browser is offline.";
-  if (!deviceIsFresh()) return "ESP1 isn't reporting, so it can't be told. Use SMS TANKCHECK,OK or the LCD.";
+  if (!esp1Online()) return "ESP1 isn't connected, so it can't be told. Use SMS TANKCHECK,OK or the LCD.";
   if (rigLocked()) return LOCKED_TITLE;
-  if (liveData.system?.state !== "IDLE_STATE") return "Only while the rig is idle: ESP1 refuses it during a run or a test.";
+  if (liveData.system?.state !== "IDLE_STATE") return "Only while the system is idle: ESP1 refuses it during a run or a test.";
   return "";
 }
 function renderTankCheck() {
@@ -5217,7 +6211,7 @@ function renderTankCheck() {
   const block = tankCheckBlockReason();
   button.hidden = !hasControlAccess();
   const sent = latestCommandOfType("TANK_CHECK_OK");
-  const waiting = sent && ["queued", "received"].includes(sent.status);
+  const waiting = commandStillPending(sent);
   button.disabled = Boolean(block) || Boolean(waiting);
   button.title = block || (waiting ? "Waiting for ESP1." : "");
   const result = document.getElementById("tankCheckResult");
@@ -5414,7 +6408,7 @@ function updateForceArmed() {
   const cancelNote = document.getElementById("cancelForceOffline");
   if (cancelNote) {
     cancelNote.hidden = !offline || left <= 0;
-    if (offline) cancelNote.textContent = `${!firebaseConnected ? "This browser is offline" : "ESP1 isn't reporting"}, so Cancel can't be sent from here. Press BACK on the LCD before the countdown ends, or send SMS STOP,ALL.`;
+    if (offline) cancelNote.textContent = `${!firebaseConnected ? "This browser is offline" : "ESP1 isn't connected"}, so Cancel can't be sent from here. Press BACK on the LCD before the countdown ends, or send SMS STOP,ALL.`;
   }
 }
 
@@ -5465,9 +6459,11 @@ function upNextItems(now) {
     // A Manual day (18 Nov 2026): ESP1 skips the column's watering times, so they are left out and the day says why.
     const manualOn = day => s.operation !== null && operationOn(s, ymdOfDate(day)) === "MANUAL";
     const manualNote = "Manual: no scheduled watering. Water it with Water a column now.";
-    if (manualOn(today)) items.push({ day: today, at: -1, time: "All day", what: `Column ${id}`, note: manualNote });
+    // The zone's own name (26 Nov 2026, zoneShownName()); id keeps which one it is.
+    const what = zoneShownName(id);
+    if (manualOn(today)) items.push({ id, day: today, at: -1, time: "All day", what, note: manualNote });
     // The day closed by a STOP reply or a lost fault (ESP1 from 18 Nov 2026): nothing more today.
-    else if (s.skippedToday) items.push({ day: today, at: -1, time: "Rest of today", what: `Column ${id}`, note: "Skipped: a STOP reply or a lost fault closed the day." });
+    else if (s.skippedToday) items.push({ id, day: today, at: -1, time: "Rest of today", what, note: "Skipped: a STOP reply or a lost fault closed the day." });
     else s.windows.forEach(w => {
       const [a, b] = w;
       // ESP1 counts both ends as inside a window (windowAt() in its main.cpp), so 12:00–13:00 is still open at 13:00.
@@ -5476,16 +6472,16 @@ function upNextItems(now) {
       if (open && done >= started) return;                          // it has watered in this one already
       // Resting after repeated faults (ESP1 from 18 Nov 2026): a time inside the rest is passed over until it ends.
       const rest = s.restMin && (open || a < nowMin + s.restMin) ? ` Resting about ${s.restMin} more min after repeated faults first.` : "";
-      items.push({ day: today, at: open ? nowMin : a, time: span(w), what: `Column ${id}`, note: (open ? `Open now. ${ifDry}.` : `${ifDry}.`) + rest, open });
+      items.push({ id, day: today, at: open ? nowMin : a, time: span(w), what, note: (open ? `Open now. ${ifDry}.` : `${ifDry}.`) + rest, open });
     });
-    if (manualOn(tomorrow)) items.push({ day: tomorrow, at: -1, time: "All day", what: `Column ${id}`, note: manualNote });
-    else s.windows.forEach(w => items.push({ day: tomorrow, at: w[0], time: span(w), what: `Column ${id}`, note: `${ifDry}.` }));
+    if (manualOn(tomorrow)) items.push({ id, day: tomorrow, at: -1, time: "All day", what, note: manualNote });
+    else s.windows.forEach(w => items.push({ id, day: tomorrow, at: w[0], time: span(w), what, note: `${ifDry}.` }));
   });
   if (forceArmedInfo) {
     const start = new Date(now.getTime() + Math.max(0, forceArmedInfo.left) * 1000);
     items.push({
       day: dayStart(start), at: start.getHours() * 60 + start.getMinutes(), time: clockText(start), forced: true,
-      what: `Forced run, column ${rawText(forceArmedInfo.columns, "?")}`,
+      what: `Forced run, ${zoneNamesText(forceArmedInfo.columns) || "?"}`,
       note: `${numberText(forceArmedInfo.liters, 1, "L")}, ${forceArmedInfo.fert ? "with nutrients" : "plain water"}. Counting down.`
     });
   }
@@ -5507,7 +6503,7 @@ function upNextItems(now) {
       items.push({
         day: dayStart(due), at: left <= 0 ? nowMin : due.getHours() * 60 + due.getMinutes(),
         time: left <= 0 ? "Due now" : `About ${clockText(due)}`, what: `${EXERCISE_PUMPS[k]} exercise`,
-        note: `${seconds}, ${left <= 0 ? "once the rig is idle" : "if the rig is idle then"}.`
+        note: `${seconds}, ${left <= 0 ? "once the system is idle" : "if the system is idle then"}.`
       });
     });
   }
@@ -5519,14 +6515,14 @@ function upNextBlockText() {
   const d = liveData.diagnostics || {};
   const state = liveData.system?.state;
   const reasons = [];
-  if (!deviceIsFresh()) reasons.push("ESP1 isn't reporting, so this is from its last report.");
+  if (!deviceIsFresh()) reasons.push(esp1Online() ? "ESP1's full report is late, so this is from its last report." : "ESP1 isn't connected, so this is from its last report.");
   if (state === "EMERGENCY_STOP" && !d.fault?.held) reasons.push("The emergency stop is on: none of this runs until Return to normal.");
   else if (d.fault?.held) reasons.push("A fault is held: none of this runs until someone chooses how to continue.");
   if (actuationsAreOff()) reasons.push("Pumps and valves are off: none of this runs until they are switched back on.");
   if (d.webManual?.held === true) reasons.push("Manual/Test is open: nothing starts by itself until it is closed.");
-  if (d.tankCheck?.needed === true) reasons.push("The mixing tank must be checked first: no column is watered by the schedule until someone confirms it (the banner at the top).");
+  if (d.tankCheck?.needed === true) reasons.push("The mixing tank must be checked first: no zone is watered by the schedule until someone confirms it (the banner at the top).");
   const reservoir = Number(liveData.sensors?.reservoirLevel);
-  if (hasValue(liveData.sensors?.reservoirLevel) && reservoir < resPausePercent()) reasons.push(`The reservoir is under ${resPausePercent()} %: no column is watered until it is refilled.`);
+  if (hasValue(liveData.sensors?.reservoirLevel) && reservoir < resPausePercent()) reasons.push(`The reservoir is under ${resPausePercent()} %: no zone is watered until it is refilled.`);
   return reasons.join(" ");
 }
 
@@ -5562,8 +6558,8 @@ function renderUpNext() {
     if (ex && !ex.enabled) html += `<p class="next-foot">Pump exercise is switched off.</p>`;
     else if (ex?.enabled && !Array.isArray(ex.nextDueMin)) html += `<p class="next-foot">Each pump is exercised every 2 days. This firmware doesn't say when each is due.</p>`;
     const on = ["A", "B", "C"].map(zoneSettings).filter(s => s.known && s.enabled);
-    if (!on.length) html += `<p class="next-foot">No column is switched on, so ESP1 has nothing to water.</p>`;
-    else if (!on.some(s => s.sched !== null && s.windows?.length)) html += `<p class="next-foot">ESP1 hasn't reported the columns' watering times yet.</p>`;
+    if (!on.length) html += `<p class="next-foot">No zone is switched on, so ESP1 has nothing to water.</p>`;
+    else if (!on.some(s => s.sched !== null && s.windows?.length)) html += `<p class="next-foot">ESP1 hasn't reported the zones' watering times yet.</p>`;
   }
   const key = `${note}\u0000${html}`;
   if (key === upNextKey) return;
@@ -5602,7 +6598,6 @@ function renderRawSensors() {
       nano.appendChild(diagnosticGroup("Tank (raw)", [
         ["Reservoir distance", numberText(r.tank?.reservoirCm, 1, "cm")],
         ["Mixing distance", numberText(r.tank?.mixingCm, 1, "cm")],
-        ["Reservoir refill flow", numberText(r.tank?.flowLpm, 2, "L/min")],
         ["Sensor status", r.tank?.reservoirStatus || r.tank?.mixingStatus
           ? `reservoir ${TANK_STATUS_WORDS[r.tank?.reservoirStatus] || (r.tank?.reservoirStatus === "K" ? "OK" : "not reported")}, mixing tank ${TANK_STATUS_WORDS[r.tank?.mixingStatus] || (r.tank?.mixingStatus === "K" ? "OK" : "not reported")}`
           : "Not reported by this firmware"],
@@ -5692,7 +6687,6 @@ const PANEL_COMMAND_RESULTS = [
   ["FORCE_RUN", "forceRunResult"],
   ["SET_EXERCISE", "exResult"],
   ["RUN_PUMP_TEST", "mtExerciseResult"],
-  ["DIAG_SWEEP", "mtSweepResult"],
   ["DIAG_SWEEP", "sweepResult"],
   ["SET_CLOCK", "sysClockResult"],
   ["SET_THRESH", "sysThreshResult"],
@@ -5873,9 +6867,11 @@ signupForm?.addEventListener("submit", async event => {
     // New account: forced to status "pending" both here and by the rules -- see /users/{uid} in
     // firebase-rules.json, which refuses any OTHER status on a self-created record. Approval is a
     // separate, operator-only write from this point on.
+    // The sign-in's own email (23 Nov 2026): the rules now check that a record an account writes for itself names the
+    // email it signs in with, so User Management can't be shown somebody else's address.
     await db.ref(`users/${credential.user.uid}`).set({
       name,
-      email,
+      email: credential.user.email || email,
       status: "pending",
       createdAt: firebase.database.ServerValue.TIMESTAMP
     });
@@ -5966,7 +6962,7 @@ document.getElementById("sysClockSendBtn")?.addEventListener("click", () => {
   if (![y, mo, d, h, mi].every(Number.isFinite)) { show("Date/time could not be read. Nothing was sent."); return; }
   // ESP1's RTC_YEAR_MIN/MAX. Outside them it only answers "clock fields out of range", which doesn't say why.
   if (y < RTC_YEAR_MIN || y > RTC_YEAR_MAX) { show(`ESP1 only accepts a year from ${RTC_YEAR_MIN} to ${RTC_YEAR_MAX}. Nothing was sent.`); return; }
-  if (!confirm(`Set ESP1's clock to ${dateVal} ${timeVal}? This affects every column's irrigation schedule.`)) return;
+  if (!confirm(`Set the system's clock to ${dateVal} ${timeVal}? Every zone's watering time follows it.`)) return;
   sendFromPanel(show, "SET_CLOCK", { clkY: y, clkMo: mo, clkD: d, clkH: h, clkMi: mi }, { operatorOnly: true });
 });
 
@@ -5979,8 +6975,50 @@ document.getElementById("sysClockNowBtn")?.addEventListener("click", () => {
   const time = document.getElementById("sysClockTime");
   if (date) date.value = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   if (time) time.value = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-  resultLine("sysClockResult")("Filled in the time now. Check it, then press Set ESP1's clock.");
+  resultLine("sysClockResult")("Filled in the time now. Check it, then press Set the clock.");
 });
+
+/* ---- The clock face on the System tab (26 Nov 2026, the owner: "for Clock in system, make a clock shape") ------------
+ * The system's own time, from rigNow() (ESP1's clock at its last report plus the report's age), so it ticks between
+ * reports. A clock that can't be read shows a "?" and no hands. Redrawn every second while the System tab is open. */
+function buildSysClockTicks() {
+  const ticks = document.getElementById("sysClockTicks");
+  if (!ticks || ticks.childElementCount) return;
+  let html = "";
+  for (let i = 0; i < 60; i++) {
+    const major = i % 5 === 0;
+    const a = i * Math.PI / 30;
+    const r1 = major ? 74 : 79, r2 = 84;
+    html += `<line class="${major ? "cf-tick-major" : "cf-tick"}" x1="${(100 + r1 * Math.sin(a)).toFixed(2)}" y1="${(100 - r1 * Math.cos(a)).toFixed(2)}" x2="${(100 + r2 * Math.sin(a)).toFixed(2)}" y2="${(100 - r2 * Math.cos(a)).toFixed(2)}"/>`;
+  }
+  for (let h = 1; h <= 12; h++) {
+    const a = h * Math.PI / 6;
+    html += `<text class="cf-num" x="${(100 + 62 * Math.sin(a)).toFixed(2)}" y="${(100 - 62 * Math.cos(a) + 5).toFixed(2)}" text-anchor="middle">${h}</text>`;
+  }
+  ticks.innerHTML = html;
+}
+function renderSysClockFace() {
+  const face = document.getElementById("sysClockFace");
+  if (!face) return;
+  buildSysClockTicks();
+  const now = liveData.system ? rigNow() : null;
+  face.classList.toggle("is-unknown", !now);
+  const turn = (id, deg) => document.getElementById(id)?.setAttribute("transform", `rotate(${deg.toFixed(2)} 100 100)`);
+  if (now) {
+    const s = now.getSeconds(), m = now.getMinutes() + s / 60, h = (now.getHours() % 12) + m / 60;
+    turn("sysClockHour", h * 30);
+    turn("sysClockMinute", m * 6);
+    turn("sysClockSecond", s * 6);
+  }
+  const title = document.getElementById("sysClockFaceTitle");
+  const words = now ? `The system's clock: ${clockText(now)}, ${now.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" })}` : "The system's clock can't be read";
+  if (title && title.textContent !== words) title.textContent = words;
+  sSet("sysClockBig", now ? clockText(now) : "--:--");
+  sSet("sysClockDay", now ? now.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" })
+    : !liveData.system ? "Waiting for the system's report"
+    : liveData.system.rtcOk === false ? "The clock chip isn't working: set the clock below"
+    : "The clock can't be read: set it below");
+}
 
 document.getElementById("sysThreshSendBtn")?.addEventListener("click", () => {
   const result = document.getElementById("sysThreshResult");
@@ -6007,10 +7045,10 @@ document.getElementById("sysThreshSendBtn")?.addEventListener("click", () => {
   if (newLines && (!Number.isInteger(res) || res < RIG_RES_LOW_PCT || res > RES_PAUSE_MAX)) {
     show(`The reservoir pause must be a whole number from ${RIG_RES_LOW_PCT} to ${RES_PAUSE_MAX} %. It can't go under ${RIG_RES_LOW_PCT} %: the reservoir's sensor can't see the water below its filter, so the pumps could run dry. Nothing was sent.`); return;
   }
-  if (start === 0 && !confirm("Soil start 0% means no column will ever be dry enough, so scheduled watering stops. Send it anyway?")) { show("Nothing was sent.", false); return; }
+  if (start === 0 && !confirm("Soil start 0% means no zone will ever be dry enough, so scheduled watering stops. Send it anyway?")) { show("Nothing was sent.", false); return; }
   const level = liveData.sensors?.reservoirLevel;
   if (newLines && res > resPausePercent() && hasValue(level) && Number(level) < res &&
-      !confirm(`The reservoir is at ${Math.round(Number(level))} % now, under the new pause of ${res} %. No column will be watered until it is refilled above ${res} %. Send it anyway?`)) {
+      !confirm(`The reservoir is at ${Math.round(Number(level))} % now, under the new pause of ${res} %. No zone will be watered until it is refilled above ${res} %. Send it anyway?`)) {
     show("Nothing was sent.", false); return;
   }
   const payload = { thStart: start, thGap: gap };
@@ -6067,12 +7105,12 @@ document.getElementById("sysAcAmpSendBtn")?.addEventListener("click", () => {
     show(`Both limits must be from ${ampsFromTenthsText(AC_AMP_LIMIT_LOW10)} to ${ampsFromTenthsText(AC_AMP_LIMIT_HIGH10)} A. Nothing was sent.`, true); return;
   }
   if (high10 - low10 < AC_AMP_MIN_GAP10) {
-    show(`The no-current limit must be at least ${ampsFromTenthsText(AC_AMP_MIN_GAP10)} A under the overcurrent limit. Nothing was sent.`, true); return;
+    show(`The low limit must be at least ${ampsFromTenthsText(AC_AMP_MIN_GAP10)} A under the high limit. Nothing was sent.`, true); return;
   }
   const system = liveData.system || {};
   const now = hasValue(system.acAmpMin10) && hasValue(system.acAmpMax10)
     ? ` They are ${ampsFromTenthsText(system.acAmpMin10)} A and ${ampsFromTenthsText(system.acAmpMax10)} A now.` : "";
-  if (!confirm(`Set the AC current limits to no-current ${ampsFromTenthsText(low10)} A and overcurrent ${ampsFromTenthsText(high10)} A?${now} A pump on the inverter stops at once above the overcurrent limit, and after 30 seconds below the no-current limit.`)) {
+  if (!confirm(`Set the AC current limits to low ${ampsFromTenthsText(low10)} A and high ${ampsFromTenthsText(high10)} A?${now} A pump stops at once above the high limit, and after 30 seconds below the low limit.`)) {
     show("Nothing was sent.");
     return;
   }
@@ -6084,16 +7122,16 @@ document.getElementById("sysAcAmpSendBtn")?.addEventListener("click", () => {
 document.getElementById("sysClearBattSwitchBtn")?.addEventListener("click", () => {
   const result = document.getElementById("sysBattSwitchResult");
   const show = (text, error = true) => { if (result) { result.textContent = text; result.className = `control-result${error ? " error" : ""}`; } };
-  if (!confirm("Clear the battery-switch fault? Check the hold-up first: this fault means a battery switch reset the controllers, and clearing it allows the next inverter use to switch again.")) return;
+  if (!confirm("Clear the battery switch fault? Check the backup power (hold-up) first: the fault means switching batteries restarted the controllers. After clearing it, the pumps on the inverter can run again.")) return;
   sendFromPanel(show, "CLEAR_BATT_SWITCH", {}, { operatorOnly: true });
 });
 
 document.getElementById("sysRestoreDefaultsBtn")?.addEventListener("click", () => {
   const result = document.getElementById("sysRestoreResult");
   const show = (text, error = true) => { if (result) { result.textContent = text; result.className = `control-result${error ? " error" : ""}`; } };
-  if (!confirm("Restore Defaults? This resets every column's mode, targets, name, and schedule window, " +
-               "plus the global thresholds, to factory values. This CANNOT be undone. Calibration, " +
-               "column-enabled wiring, and WiFi/ThingSpeak setup are kept.")) return;
+  if (!confirm("Restore factory settings? Every zone's mode, targets, name and watering times, and the watering thresholds, " +
+               "go back to how they came. This CAN'T be undone. Calibration, which zones are on, and the Wi-Fi and " +
+               "ThingSpeak setup are kept.")) return;
   sendFromPanel(show, "RESTORE_DEFAULTS", {}, { operatorOnly: true });
 });
 
@@ -6101,6 +7139,7 @@ document.getElementById("sysRestoreDefaultsBtn")?.addEventListener("click", () =
 function updateSystemTab() {
   setText("sysClockCurrent", deviceTimeText(liveData.system?.deviceTime));
   setText("sysClockRtcOk", booleanText(liveData.system?.rtcOk, "OK", "Not OK"));
+  renderSysClockFace();
   const system = liveData.system || {};
   setText("sysBattSwitching", v3Only(booleanText(system.secondaryBattSwitching, "On", "Off in this firmware")));
   setText("sysBattSwitchFault", v3Only(booleanText(system.battSwitchFault, "Latched: all inverter use is blocked", "None")));
@@ -6156,7 +7195,7 @@ function updateAcVoltPanel(system) {
 function updateAcAmpPanel(system) {
   const known = hasValue(system.acAmpMin10) && hasValue(system.acAmpMax10);
   setText("sysAcAmpCurrent", known
-    ? `No-current ${ampsFromTenthsText(system.acAmpMin10)} A, overcurrent ${ampsFromTenthsText(system.acAmpMax10)} A`
+    ? `Low ${ampsFromTenthsText(system.acAmpMin10)} A, high ${ampsFromTenthsText(system.acAmpMax10)} A`
     : liveData.system ? "Not reported by this firmware: update ESP1 (16 Nov 2026)" : "Unavailable");
   const snapshotAge = hasValue(liveData.meta?.updatedAt) ? Math.max(0, serverNow() - Number(liveData.meta.updatedAt)) : 0;
   setText("sysAcAmpLast", hasValue(system.acAmpLast)
@@ -6225,7 +7264,7 @@ function writeManualHold(want) {
   const seq = Math.max(Math.floor(Date.now() / 1000), lastManualSeq + 1);
   lastManualSeq = seq;
   return db.ref("irrigation/manual").set({ seq, want })
-    .catch(error => { setCommandStatus(`Could not reach the rig: ${error.message}`, "error"); return false; });
+    .catch(error => { setCommandStatus(`Could not reach the system: ${error.message}`, "error"); return false; });
 }
 
 /* Hold-to-run (2026-09-10): mirrors writeManualHold()'s own gate/seq pattern, but writes
@@ -6242,7 +7281,7 @@ function writeTestHold(want, bit) {
   if (want && (!isApprovedUser() || !canAccessPrivilegedTabs() || rigLocked())) return Promise.resolve(false);
   const seq = Date.now();
   return db.ref("irrigation/testHold").set({ seq, bit, want })
-    .catch(error => { setCommandStatus(`Could not reach the rig: ${error.message}`, "error"); return false; });
+    .catch(error => { setCommandStatus(`Could not reach the system: ${error.message}`, "error"); return false; });
 }
 
 let mtHoldActiveBtn = null;   // the button currently mid-hold, or null
@@ -6279,6 +7318,7 @@ function mtHoldStop(clearedByRelease, stoppedAtCap = false) {
   const startedMs = Number(btn.dataset.holdStartMs || 0);
   if (startedMs) reportHoldResult(target, Date.now() - startedMs, stoppedAtCap);
   delete btn.dataset.holdStartMs;
+  renderHoldAcWait();                  // the AC pump reminder goes with the hold (25 Nov 2026)
   return released;
 }
 
@@ -6294,6 +7334,7 @@ function mtHoldStart(btn) {
   mtHoldActiveBtn = btn;
   btn.classList.add("holding");
   btn.dataset.holdStartMs = String(Date.now());
+  renderHoldAcWait();                  // transfer or booster: "starting…" at once (25 Nov 2026)
   mtHoldCapTimer = setTimeout(() => { if (mtHoldActiveBtn === btn) mtHoldStop(true, true); }, MT_HOLD_MAX_MS);
   // A confirmed pH arm is consumed by the press it was meant for -- releasing and pressing again
   // needs a fresh confirm(), same one-shot spirit as the Timed-pulses confirm above.
@@ -6373,7 +7414,7 @@ function reportHoldResult(target, ms, stoppedAtCap) {
 
 function requestManualHold() {
   if (rigLocked()) return;                    // the rules refuse it; renderManualHold() says why
-  if (!mtHoldTimer) logActivity("Opened Manual/Test (the rig leaves automatic)");
+  if (!mtHoldTimer) logActivity("Opened Manual/Test (the system leaves automatic)");
   const answer = liveData.diagnostics?.webManual?.state;
   mtStaleAnswer = answer === "refused" || answer === "revoked" ? answer : null;
   mtAskedAt = serverNow();
@@ -6405,6 +7446,11 @@ let mtStaleAnswer = null;     // the "refused" or "revoked" already published wh
 const MT_HOLD_ANSWER_GRACE_MS = 6000;
 
 function manualHoldState() {
+  // ESP1 Plan B answers a ping with its manual-mode state, which is newer than an old report (19 Nov 2026).
+  const pong = newerPong();
+  if (pong && ["idle", "held", "refused", "revoked"].includes(pong.manual)) {
+    return (pong.manual === "refused" || pong.manual === "revoked") && pong.at < mtAskedAt ? "idle" : pong.manual;
+  }
   const state = String(liveData.diagnostics?.webManual?.state || "idle");
   if (state !== "refused" && state !== "revoked") return state;
   const stamp = Number(liveData.meta?.updatedAt || 0);
@@ -6428,17 +7474,20 @@ function renderManualHold() {
     // request is silently never granted (writeManualHold() no-ops), so without this it was
     // indistinguishable from "the page is broken" or "ESP1 is offline."
     else if (!isApprovedUser()) note.textContent = "Your account is awaiting operator approval before it can use this control.";
-    else if (rigLocked()) note.textContent = "The rig is locked, so nothing on this tab can be used. Unlock it first: operators, and accounts with 1-hour access or Sub-operator, can.";
-    // Checked ahead of every state branch, including "held" -- a stale snapshot can't be trusted to
-    // mean the rig is still there, and telling the operator "Manual mode active" from stale data would
-    // be actively misleading.
-    else if (!deviceIsFresh()) note.textContent = `ESP1 appears offline — ${snapshotAgeText()}. Your request is queued but cannot be granted until it reconnects.`;
-    else if (state === "held")    note.textContent = `Manual mode active — the rig is out of automatic${wm.secondsLeft ? ` (renews, ${wm.secondsLeft}s left)` : ""}.`;
-    else if (state === "refused") note.textContent = `The rig refused manual mode: ${rawText(wm.reason, "not idle")}. Wait for it to finish, then press Proceed to ask again.`;
-    else if (state === "revoked") note.textContent = "The rig operator took control at the LCD.";
-    else note.textContent = "Requesting manual control from the rig…";
+    else if (rigLocked()) note.textContent = "The system is locked, so nothing on this tab can be used. Unlock it first: operators, and accounts with 1-hour access or Sub-operator, can.";
+    // Checked ahead of every state branch, including "held" -- with ESP1 not answering at all, telling the
+    // operator "Manual mode active" from old data would be actively misleading.
+    else if (!esp1Online()) note.textContent = `ESP1 is offline: ${esp1HeardText()}. Your request stays in place, and ESP1 grants it as soon as it is connected again (if the system is idle).`;
+    // Connected with an old report (19 Nov 2026, the owner: "make it granted, even if it has no latest snapshot"):
+    // ESP1 reads the request every 3 s and grants it from an idle rig, so the page treats it as granted. A Plan B
+    // ESP1 says so in its ping answer (newerPong()), which then takes the branches below.
+    else if (!deviceIsFresh() && !newerPong()) note.textContent = `Manual mode granted: ESP1 is connected (it answered ${agoText(Math.max(0, serverNow() - esp1AnswerAt()))}). Its full report hasn't come through yet (${snapshotAgeText().toLowerCase()}), so the system's state shown here is from then. ESP1 still checks every test itself and refuses one it can't run.`;
+    else if (state === "held")    note.textContent = `Manual mode active — the system is out of automatic${wm.secondsLeft && deviceIsFresh() ? ` (renews, ${wm.secondsLeft}s left)` : ""}.`;
+    else if (state === "refused") note.textContent = `The system refused manual mode: ${rawText(wm.reason, "not idle")}. Wait for it to finish, then press Proceed to ask again.`;
+    else if (state === "revoked") note.textContent = "The system operator took control at the LCD.";
+    else note.textContent = "Requesting manual control from the system…";
     // Asking is the normal first step, not an error.
-    const refusedOrUnavailable = !isApprovedUser() || rigLocked() || !deviceIsFresh() || state === "refused" || state === "revoked";
+    const refusedOrUnavailable = !isApprovedUser() || rigLocked() || !esp1Online() || state === "refused" || state === "revoked";
     note.className = refusedOrUnavailable ? "control-result error" : state === "held" ? "field-note" : "control-result";
   }
   // Proceed reveals the screen regardless of hold state (2026-09-10 revision) -- previously this
@@ -6470,7 +7519,7 @@ function renderManualHold() {
   if (rigLocked() && (mtArmed || mtHoldTimer)) {
     if (mtArmed) {
       setManualTestArmed(false);
-      if (onTab) setCommandStatus("The rig was locked, so Manual/Test closed and the rig went back to automatic.", "error");
+      if (onTab) setCommandStatus("The system was locked, so Manual/Test closed and the system went back to automatic.", "error");
     }
     releaseManualHold();
   }
@@ -6482,7 +7531,7 @@ function renderManualHold() {
   if (onTab && mtArmed && (state === "revoked" || state === "refused")) {
     setManualTestArmed(false);
     if (state === "revoked") {
-      setCommandStatus("Manual mode was revoked at the rig — the operator there took control.", "error");
+      setCommandStatus("Manual mode was revoked at the system — the operator there took control.", "error");
       document.querySelector('.tab[data-view="dashboard"]')?.click();
     } else if (state === "refused") {
       // Previously only "revoked" stopped the 20s keep-alive (via the dashboard bounce triggering
@@ -6500,9 +7549,12 @@ function renderManualHold() {
   // they're re-enabled after a reconnect.
   const controlsNote = document.getElementById("mtControlsNote");
   if (controlsNote && mtArmed) {
-    if (!deviceIsFresh()) {
-      controlsNote.textContent = `ESP1 appears offline — ${snapshotAgeText()}. Requests are queued but nothing runs until it reconnects.`;
+    if (!esp1Online()) {
+      controlsNote.textContent = `ESP1 is offline: ${esp1HeardText()}. The tests come back as soon as it answers again.`;
       controlsNote.className = "control-result error";
+    } else if (!deviceIsFresh() && !newerPong()) {
+      controlsNote.textContent = `Direct hardware control — granted: ESP1 is connected (answered ${agoText(Math.max(0, serverNow() - esp1AnswerAt()))}), but its full report is late, so states shown here may be old.`;
+      controlsNote.className = "control-result";
     } else if (state === "held") {
       controlsNote.textContent = "Direct hardware control — this tab drives the hardware directly.";
       controlsNote.className = "control-result";
@@ -6511,7 +7563,7 @@ function renderManualHold() {
       // hold yet. Revoked/refused are handled above (they flip mtArmed off before this note runs), so
       // this branch cannot see them -- nothing here needs to stop an in-progress hold-to-run press.
       // The grant forces a snapshot, but that one can miss it, and then the next is up to a minute away.
-      controlsNote.textContent = "Waiting for the rig to grant manual mode. This can take up to a minute to show here.";
+      controlsNote.textContent = "Waiting for the system to grant manual mode. This can take up to a minute to show here.";
       controlsNote.className = "control-result";
     }
   }
@@ -6547,13 +7599,13 @@ function updatePulseNote() {
   if (MT_DOSING[t] && s > 0) {
     const ml = (50 * s / 60).toFixed(1);
     const corrosive = (t === "phUp" || t === "phDn");
-    note.textContent = `This dispenses roughly ${ml} mL of ${corrosive ? "pH adjuster (corrosive)" : "nutrient concentrate"} into the mixing tank.`;
+    note.textContent = `This puts about ${ml} mL of ${corrosive ? "pH liquid (corrosive)" : "nutrient concentrate"} into the mixing tank.`;
     note.className = corrosive ? "control-result error" : "field-note";
   } else if (t === "servoL" || t === "servoR") {
-    note.textContent = "Moves only the pump-selector servo on the Nano, with the inverter OFF, so no pump runs; the Pump selector switch above does the same in one press. Give it 10 to 15 seconds: ESP2 first waits for the inverter to be dead, and ESP1 from 16 Nov 2026 ends the test as soon as the move is settled. The result says whether the Nano confirmed the move.";
+    note.textContent = "Moves only the pump selector, with the inverter off, so no pump runs (the Pump selector switch above does the same in one press). Give it 10 to 15 seconds. The result says whether the move was confirmed.";
     note.className = "field-note";
   } else if (t === "mixer") {
-    note.textContent = "The mixer is a 12 V DC motor on its own relay (no inverter). It has no flow meter, so this reports no flow reading — only that the relay ran.";
+    note.textContent = "The mixer has its own switch (no inverter). The result only says that it ran.";
     note.className = "field-note";
   } else {
     note.textContent = "";
@@ -6669,31 +7721,8 @@ function sendServoMove(target) {
 document.querySelectorAll("#mtServoPanel .servo-option").forEach(button =>
   button.addEventListener("click", () => sendServoMove(button.dataset.servoTarget)));
 
-// Flow-meter table. Shares the sweep with the Diagnostics tab -- one DIAG_SWEEP fills both.
-const MT_FLOW_LABEL = {
-  // web v.4: the reservoir → mix and mix → column meters are gone (the tank ultrasonics meter that water).
-  FLOW_NUTA: "Nutrient A", FLOW_NUTB: "Nutrient B", FLOW_NUTC: "Nutrient C",
-  FLOW_NUTD: "Nutrient D", FLOW_PHUP: "pH up", FLOW_PHDN: "pH down"
-};
-function renderFlowMeters() {
-  const box = document.getElementById("mtFlowGrid");
-  const r = liveData.diagnostics?.sensorsRaw?.esp2;
-  const sweeping = Boolean(r?.sweepActive);
-  const left = Number(r?.sweepSecondsLeft || 0);
-  setDeviceStatus("mtSweepState", sweeping ? (left ? `SWEEPING ${left}s` : "SWEEPING") : "ESP2 IDLE",
-                  sweeping ? "active" : "off");
-  if (!box) return;
-  box.innerHTML = "";
-  const vals = r?.values;
-  const rows = Object.keys(MT_FLOW_LABEL)
-    .filter(id => vals && vals[id])
-    .map(id => [MT_FLOW_LABEL[id], `${numberText(vals[id].raw, 0)} · ${vals[id].valid ? "ok" : "BAD"} · ${formatAge(vals[id].ageMs)}`]);
-  if (!rows.length) {
-    box.innerHTML = '<p class="muted">No flow readings yet. ESP2 is powered down between runs — run a sweep.</p>';
-    return;
-  }
-  box.appendChild(diagnosticGroup("Flow meters (raw pulse counts)", rows));
-}
+// (Manual/Test's Flow meter check and its table, renderFlowMeters(), left on 25 Nov 2026: the owner measures the water
+// with the tank ultrasonics and the pumps' run times only. Diagnostics' ESP2 sensor sweep stays.)
 
 /* Preventive pump exercise. The controls mirror ESP1's current setting rather than assuming a
  * default, so opening the tab shows what the rig is actually doing. Only re-seeded when the operator
@@ -6756,9 +7785,8 @@ document.getElementById("pulseBtn")?.addEventListener("click", () => {
       !confirm(`Dispense pH adjuster for ${seconds} s? This is corrosive and goes into the mixing tank.`)) return;
   queueCommand("TEST_PULSE", { target, seconds }, { operatorOnly: true });
 });
-// The Diagnostics tab has its own sweep button; both queue the same DIAG_SWEEP and fill both tables.
-// Both are plain buttons (not form submits), so the HTML min/max on the paired input never fires --
-// same reason every other actuating numeric field on this page validates in JS before sending.
+// The Diagnostics tab's sweep button (DIAG_SWEEP). A plain button (not a form submit), so the HTML min/max on the paired
+// input never fires -- same reason every other actuating numeric field on this page validates in JS before sending.
 function sweepSecondsOrReject(inputId) {
   const seconds = numberFromInput(inputId);
   if (!Number.isInteger(seconds) || seconds < 10 || seconds > 120) {
@@ -6767,13 +7795,10 @@ function sweepSecondsOrReject(inputId) {
   }
   return seconds;
 }
+// Diagnostics is for the privileged tier since 25 Nov 2026, and so is its sweep (firebase-rules.json agrees).
 document.getElementById("sweepBtn")?.addEventListener("click", () => {
   const seconds = sweepSecondsOrReject("sweepSeconds");
-  if (seconds !== null) sendFromPanel(resultLine("sweepResult"), "DIAG_SWEEP", { seconds });
-});
-document.getElementById("mtSweepBtn")?.addEventListener("click", () => {
-  const seconds = sweepSecondsOrReject("mtSweepSeconds");
-  if (seconds !== null) sendFromPanel(resultLine("mtSweepResult"), "DIAG_SWEEP", { seconds }, { operatorOnly: true });
+  if (seconds !== null) sendFromPanel(resultLine("sweepResult"), "DIAG_SWEEP", { seconds }, { operatorOnly: true });
 });
 document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => {
   // Defense-in-depth (2026-09-10, concern raised about non-privileged Manual/Test access): a tab
@@ -6787,7 +7812,7 @@ document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", (
   const view = tab.dataset.view;
   if ((view === "manualtest" || view === "system") && !canAccessPrivilegedTabs()) return;
   if (view === "users" && !isOperator()) return;
-  if (view === "diagnostics" && !hasControlAccess()) return;
+  if (view === "diagnostics" && !canAccessPrivilegedTabs()) return;   // the privileged tier since 25 Nov 2026
   // Leaving Manual/Test re-arms its gate, so you can never land back on live hardware controls
   // already unlocked from a previous visit.
   // Entering Manual/Test asks the rig for the hold; leaving gives it straight back rather than
@@ -6796,9 +7821,22 @@ document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", (
   else { setManualTestArmed(false); releaseManualHold(); mtHoldStop(true); }
   document.querySelectorAll(".tab").forEach(item => item.classList.toggle("active", item === tab));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === view));
+  markViewEntering(view);
   // Don't leave the gate blank until the next snapshot, which can be a minute away.
   if (view === "manualtest") renderManualHold();
 }));
+
+// The cards of a tab rise in one after another as it opens (25 Nov 2026, the owner: "add more animations"), and only
+// then: a card rebuilt later (a report, a presence change, Edit settings) must not jump in again. style.css .is-entering.
+let viewEnterTimer = null;
+function markViewEntering(id) {
+  const view = document.getElementById(id);
+  if (!view) return;
+  document.querySelectorAll(".view.is-entering").forEach(v => v.classList.remove("is-entering"));
+  view.classList.add("is-entering");
+  clearTimeout(viewEnterTimer);
+  viewEnterTimer = setTimeout(() => view.classList.remove("is-entering"), 950);
+}
 
 // Light is the default from 18 Nov 2026 (the owner's choice); a saved choice is kept. The <head> script applies it
 // before the first paint; this repeats it for safety and keeps the button in step. Storage can be blocked (private
@@ -6827,21 +7865,233 @@ const contributorsDialog = document.getElementById("contributorsDialog");
 document.getElementById("contributorsBtn")?.addEventListener("click", () => contributorsDialog?.showModal());
 contributorsDialog?.querySelector(".closeDialog")?.addEventListener("click", () => contributorsDialog.close());
 
+/* ---- AC pump start reminder (25 Nov 2026) ----------------------------------------------------------------------------
+ * The owner: "add a reminder after each turning on the AC pumps, that this may take certain seconds, or detect if the
+ * relay of the AC pumps is on, then remove the reminder and put the motor is now running. It is because of the servo
+ * motor switching certain seconds before the AC pump on. Add this reminder to each function that needs to turn on the
+ * AC pump."
+ * The transfer and booster pumps share the inverter: for every start, ESP2 switches the inverter off, the Nano's servo
+ * moves the pump selector, and only then does the inverter relay come on (with ESP2 powered up first when it was off).
+ * So a pump starts some seconds after the step or the test that asked for it.
+ * ESP1 Plan B from 25 Nov 2026 ("AC on") publishes the pump ESP2 really powered as actuators.acPump ("TRANSFER" |
+ * "BOOSTER" | "OFF", from ESP2's PUMP,<p>,ON .. PUMP,OFF) and acOnForMs, and pushes a report at once to a watching page
+ * when it changes. With it the reminder turns into "The motor is now running." With older firmware (no acPump) the page
+ * can't see the motor: it shows the reminder while the start is underway, and says so.
+ * Where: the dashboard's Current activity and Controls' Water a column now (any run, scheduled or forced: the fill uses
+ * the transfer pump, the delivery the booster), and Manual/Test's timed test, hold-to-run test and pump exercise. */
+const AC_PUMP_WORDS = { TRANSFER: "transfer pump", BOOSTER: "booster pump" };
+// Which AC pump each Manual/Test target starts (TEST_PULSE target / testHold bit / RUN_PUMP_TEST pump).
+const AC_TARGET_PUMP = { transfer: "TRANSFER", colA: "BOOSTER", colB: "BOOSTER", colC: "BOOSTER", booster: "BOOSTER" };
+const AC_START_NOTE = "The pump selector switches first, then the inverter turns on, so this can take up to about 30 seconds.";
+// With firmware that can't confirm the motor, the reminder is shown this long after the start was first seen.
+const AC_UNCONFIRMED_SHOW_MS = 45000;
+
+// "TRANSFER" | "BOOSTER" | "OFF" from a current report of firmware that publishes it; null when it can't be known.
+function acPumpNow() {
+  const ac = liveData.actuators?.acPump;
+  if (typeof ac !== "string" || !deviceIsFresh()) return null;
+  return ac === "TRANSFER" || ac === "BOOSTER" ? ac : "OFF";
+}
+function acFeedbackSupported() {
+  return typeof liveData.actuators?.acPump === "string";
+}
+// How long the motor has been on, at this moment (the report's own figure plus its age), or null.
+function acOnForMs() {
+  const ms = Number(liveData.actuators?.acOnForMs);
+  if (!Number.isFinite(ms) || acPumpNow() === null || acPumpNow() === "OFF") return null;
+  return ms + Math.max(0, serverNow() - Number(liveData.meta?.updatedAt || serverNow()));
+}
+
+// The reminder's own markup: a small motor whose blades wait (amber, the selector lever rocking) and then spin (green).
+function ensureAcWait(box) {
+  if (box.dataset.built) return;
+  box.dataset.built = "1";
+  box.innerHTML = `
+      <svg class="ac-wait-art" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+        <circle class="ac-wait-ring" cx="24" cy="24" r="21"/>
+        <g class="ac-wait-blades"><path d="M24 24 L21 9 Q24 6 27 9 Z"/><path d="M24 24 L39 21 Q42 24 39 27 Z"/><path d="M24 24 L27 39 Q24 42 21 39 Z"/><path d="M24 24 L9 27 Q6 24 9 21 Z"/><circle cx="24" cy="24" r="3.6"/></g>
+        <g class="ac-wait-lever"><path d="M24 44 L24 35"/><circle cx="24" cy="34" r="3"/></g>
+        <g class="ac-wait-check"><circle cx="38" cy="10" r="8"/><path d="M34.5 10.2 L37 12.6 L41.6 7.6"/></g>
+      </svg>
+      <span class="ac-wait-words"><strong class="ac-wait-title"></strong><span class="ac-wait-text"></span></span>
+      <button type="button" class="info-icon" aria-haspopup="dialog" aria-expanded="false" aria-label="About the pump starting" data-info-title="Why it takes a moment" data-info-text="The transfer and booster pumps share one inverter. For each start the pump selector (a servo) switches to that pump first, then the inverter turns on, so the motor starts some seconds after the step or test that asked for it." data-help="help-ac-start">i</button>`;
+}
+// state: "starting" | "running" | "unconfirmed"; hide with state null.
+function setAcWait(id, state, title = "", text = "") {
+  const box = document.getElementById(id);
+  if (!box) return;
+  if (!state) { if (!box.hidden) box.hidden = true; delete box.dataset.state; return; }
+  ensureAcWait(box);
+  if (box.dataset.state !== state) box.dataset.state = state;
+  const titleEl = box.querySelector(".ac-wait-title");
+  const textEl = box.querySelector(".ac-wait-text");
+  if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
+  if (textEl && textEl.textContent !== text) textEl.textContent = text;
+  if (box.hidden) box.hidden = false;
+}
+// The words for one start, given the pump it needs and what the report says. run: a watering's step, not a test.
+function acWaitWords(kind, what, run = false) {
+  const name = AC_PUMP_WORDS[kind] || "pump";
+  const now = acPumpNow();
+  if (now === kind) {
+    const on = acOnForMs();
+    return ["running", "The motor is now running.", `${what || name.charAt(0).toUpperCase() + name.slice(1)}${on !== null ? `: on for ${formatAge(on)}` : ""}.`];
+  }
+  if (acFeedbackSupported()) return ["starting", `Starting the ${name}…`, AC_START_NOTE];
+  return ["unconfirmed", `Starting the ${name}…`, `${AC_START_NOTE} This firmware doesn't report the motor itself, ` +
+    (run ? "so this page can't show the moment it starts." : "so the test's result is what tells you it ran.")];
+}
+
+// A run (scheduled or forced): the fill needs the transfer pump, the delivery the booster (ESP1's stage flags).
+const acRunSeen = { key: "", at: 0 };
+function renderRunAcWait() {
+  const a = liveData.actuators || {};
+  const run = liveData.diagnostics?.runProgress || {};
+  const kind = deviceIsFresh() && run.active ? (a.transferRunning ? "TRANSFER" : a.boosterRunning ? "BOOSTER" : null) : null;
+  const ids = ["sActAcWait", "forceAcWait"];
+  if (!kind) { acRunSeen.key = ""; ids.forEach(id => setAcWait(id, null)); return; }
+  const key = `${kind}|${rawText(run.stage, "")}|${rawText(run.zone, "")}`;
+  if (acRunSeen.key !== key) { acRunSeen.key = key; acRunSeen.at = Date.now(); }
+  const what = kind === "TRANSFER" ? "Transfer pump: filling the mixing tank from the reservoir"
+    : `Booster pump: sending the water to column ${rawText(run.zone, "?")}`;
+  const [state, title, text] = acWaitWords(kind, what, true);
+  // Without the motor's own report the reminder can't be cleared by it: it goes once the start has had its time.
+  const show = state !== "unconfirmed" || Date.now() - acRunSeen.at < AC_UNCONFIRMED_SHOW_MS;
+  ids.forEach(id => setAcWait(id, show ? state : null, title, text));
+}
+
+// A Manual/Test start that has a command row (timed test, pump exercise): from ESP1's pick-up until it answers.
+function renderCommandAcWait(id, type, pumpOf) {
+  const latest = latestCommandOfType(type);
+  const kind = latest ? pumpOf(latest.payload || {}) : null;
+  const age = latest ? serverNow() - Number(latest.requestedAt || 0) : Infinity;
+  // Still going: picked up or started, and not answered. A row older than 3 minutes is left to Command status.
+  const going = latest && ["queued", "received", "accepted"].includes(latest.status) && age < 180000;
+  if (!kind || !going) { setAcWait(id, null); return; }
+  if (latest.status === "queued") { setAcWait(id, "starting", "Sent. Waiting for the system to pick it up…", AC_START_NOTE); return; }
+  const [state, title, text] = acWaitWords(kind);
+  const show = state !== "unconfirmed" || age < AC_UNCONFIRMED_SHOW_MS + 10000;
+  setAcWait(id, show ? state : null, title, text);
+}
+
+// Hold-to-run: while a transfer or booster button is held.
+function renderHoldAcWait() {
+  const target = mtHoldActiveBtn?.dataset.holdTarget;
+  const kind = AC_TARGET_PUMP[target];
+  if (!kind) { setAcWait("holdAcWait", null); return; }
+  const [state, title, text] = acWaitWords(kind);
+  setAcWait("holdAcWait", state, state === "running" ? title : `Keep holding: starting the ${AC_PUMP_WORDS[kind]}…`,
+    state === "running" ? text : "The pump selector switches first, then the inverter turns on, so the motor starts a few seconds after you press.");
+}
+
+function renderAcWaits() {
+  renderRunAcWait();
+  renderCommandAcWait("pulseAcWait", "TEST_PULSE", p => AC_TARGET_PUMP[p.target] || null);
+  renderCommandAcWait("exAcWait", "RUN_PUMP_TEST", p => AC_TARGET_PUMP[p.pump] || null);
+  renderHoldAcWait();
+}
+
 /* ---- Refresh (2026-11-17; "link lite" since 18 Nov 2026 g) ----------------------------------------------------------
  * The owner, 18 Nov 2026 (evening): "make the website communication back to before, no longer high realtime update ...
  * but still it automatically refreshes to request data from the system, and add a refresh button. To lessen the load of
  * ESP1." ESP1 (web v.4 of 18 Nov g) reports by itself once a minute (meta.refreshMs), and this page shows each report as
  * it arrives. On top of that it asks ESP1 for one report at once (irrigation/viewer/refreshAt):
  *   - when the page opens or comes back to the front,
- *   - by itself when ESP1's regular report is overdue (one interval + 30 s), at most every AUTO_REFRESH_MIN_GAP_MS,
  *   - and when Refresh is pressed (which also says how long ESP1 took).
- * It no longer tells ESP1 that someone is watching (irrigation/viewer/at every 15 s, 17 Nov to 18 Nov f): that set a
- * faster pace, the load this undoes. The pace itself is ESP1's; nothing here assumes a number. */
-const AUTO_REFRESH_MIN_GAP_MS = 120000;
-// How long Refresh waits for ESP1's answer: ESP1 reads the request within ~6 s and answers at most every 10 s (30 s busy).
+ * (Until 19 Nov it also asked for one when ESP1's regular report was overdue; that is a link ping now, see below.)
+ * From 18 Nov g to 23 Nov it no longer told ESP1 that someone is watching (irrigation/viewer/at every 15 s, 17 Nov to
+ * 18 Nov f, set a faster pace while ESP1's link was failing for want of memory). Since 23 Nov 2026 it does again, every
+ * 30 s and only while on screen (beatViewer(), "live while watched"). The pace itself is ESP1's; nothing here assumes a
+ * number.
+ *
+ * 19 Nov 2026, the owner: "make the refresh button request to the rig more like manual/test way. But don't show on LCD.
+ * In refreshing must request data from rig ... or automatically refresh every 1 min, but takes less heavy work load to
+ * ESP1." On 18-19 Nov ESP1's ~5 KB report was the request that failed (weak Wi-Fi, and memory: a new secure connection
+ * needs two ~16.7 KB buffers), so a Refresh that only waited for a report said "no new report" even while ESP1 was
+ * reading the queue. Now Refresh is a request with an answer, like Manual/Test:
+ *   1. it asks for a report (viewer/refreshAt, as before: ESP1 polls it every 6 s and sends one at once), and
+ *   2. it sends a link ping (sendLinkPing()), which ESP1 answers from the command poll within ~3 s with a ~100-byte
+ *      status -- nothing on the LCD, no SD row, no extra report;
+ *   3. the page says when ESP1 answered, then when the report landed; ESP1 counts as online on the answer alone.
+ * Automatically: ESP1 already sends a report every minute by itself (meta.refreshMs), and the page shows each one. When
+ * one is overdue, the page no longer asks for ANOTHER full report (that added load exactly when ESP1 was struggling);
+ * it sends a link ping instead, at most once a minute for all open pages together, to tell "connected, report late"
+ * from "not connected". */
+// How long Refresh waits for ESP1's report: ESP1 reads the request within ~6 s and answers at most every 10 s (30 s busy).
 function refreshWaitMs() { return liveData.meta?.linkMode === "busy" ? 45000 : 20000; }
-let refreshAskedAt = 0, refreshBaseStamp = 0, refreshTimeout = null, refreshClearTimer = null;
-let pageWasVisible = false, lastAutoRefreshAt = 0;
+// Opening the page or coming back to it asks ESP1 for a report only when the one on screen is at least this old.
+const REPORT_FRESH_ENOUGH_MS = 20000;
+let refreshAskedAt = 0, refreshBaseStamp = 0, refreshBaseAnswer = 0, refreshAnsweredAt = 0, refreshTimeout = null, refreshClearTimer = null;
+let pageWasVisible = false, lastAutoPingAt = 0;
+
+/* ---- Link pings ------------------------------------------------------------------------------------------------- */
+const LINK_PING_EVERY_MS = 60000;     // the automatic check, for all open pages together
+const LINK_PING_WAIT_MS = 20000;      // an unanswered ping is withdrawn after this: ESP1 isn't reading the queue
+const LINK_PING_KEEP_MS = 120000;     // answered / withdrawn pings are deleted after this, by whichever page sees them
+const myLinkPings = new Set();        // the pings this page sent
+let lastPingTidyAt = 0;
+
+function canLinkPing() {
+  return Boolean(db && auth?.currentUser && isApprovedUser() && !databaseAccessDenied && firebaseConnected);
+}
+
+// A ping still waiting for ESP1, from any page. One at a time is enough for everyone.
+function pendingLinkPing() {
+  const now = serverNow();
+  return commandRows.find(row => isLinkPingRow(row) && row.type && row.status === "queued"
+    && now - Number(row.requestedAt || now) < LINK_PING_WAIT_MS);
+}
+
+// Resolves with the ping row's id ("" when none could be sent). Not through queueCommand(): no cooldown, toast or
+// activity entry, and any approved account may send it (the rules allow exactly this row, and nothing more).
+function sendLinkPing() {
+  if (!canLinkPing()) return Promise.resolve("");
+  const pending = pendingLinkPing();
+  if (pending) return Promise.resolve(pending.id);
+  const pushed = db.ref("irrigation/commands").push({
+    type: "RECOVER",
+    payload: { action: LINK_PING_ACTION },
+    status: "queued",
+    source: "dashboard",
+    requestedAt: firebase.database.ServerValue.TIMESTAMP
+  });
+  myLinkPings.add(pushed.key);
+  return pushed.then(() => pushed.key).catch(error => {
+    myLinkPings.delete(pushed.key);
+    console.warn("link ping", error);
+    return "";
+  });
+}
+
+// Keeps the queue tidy, from the commands listener and the 1 s tick (at most every 5 s):
+//   - a ping ESP1 hasn't read is withdrawn (this page's own after LINK_PING_WAIT_MS, anyone's after 3x that), so ESP1
+//     skips it later;
+//   - a ping ESP1 has finished with (rejected / completed), or one withdrawn, is deleted once LINK_PING_KEEP_MS old,
+//     by any page, so pings never fill Command status or ESP1's 10-row window.
+// Never a ping ESP1 is still answering ("received"): its last status would land on a deleted row.
+function syncLinkPings() {
+  if (!canLinkPing() || Date.now() - lastPingTidyAt < 5000) return;
+  lastPingTidyAt = Date.now();
+  const now = serverNow();
+  commandRows.filter(isLinkPingRow).forEach(row => {
+    const ref = db.ref(`irrigation/commands/${row.id}`);
+    const asked = Number(row.requestedAt || 0);
+    const answered = Number(row.updatedAt || 0);
+    // Our own after 20 s; anyone's after a minute (its page may have closed), so pings never pile up while ESP1 is away.
+    const waitMs = myLinkPings.has(row.id) ? LINK_PING_WAIT_MS : 3 * LINK_PING_WAIT_MS;
+    if (row.type && row.status === "queued" && asked && now - asked >= waitMs) {
+      ref.update({ status: "withdrawn", detail: "no answer from ESP1", updatedAt: firebase.database.ServerValue.TIMESTAMP })
+        .catch(() => {});   // ESP1 picked it up first: then it's answered, which is better
+      return;
+    }
+    const done = ["rejected", "completed", "withdrawn"].includes(row.status) || (!row.type && row.status !== "queued");
+    if (done && answered && now - answered >= LINK_PING_KEEP_MS) {
+      ref.remove().then(() => myLinkPings.delete(row.id)).catch(() => {});
+    }
+  });
+}
+
+/* ---- Asking ESP1 for a report, and the automatic link check -------------------------------------------------------------- */
 
 // Ask ESP1 for one report now. The rule takes refreshAt within the last minute and at most every 2 s.
 function askForReport() {
@@ -6852,23 +8102,52 @@ function askForReport() {
   });
 }
 
-// From the 1 s tick and on visibility changes: show Refresh to the accounts that may use it, ask for a report when the
-// page comes (back) into view, and by itself when ESP1's regular report is overdue.
+/* ---- Live while watched (23 Nov 2026) ------------------------------------------------------------------------------------
+ * The owner, 23 Nov 2026: "Verify the connectivity, that the ESP1 will send almost realtime, without making it heavy work
+ * for ESP1 ... Must be realtime but possible that ESP1 can handle." While this page is open AND on screen it writes
+ * irrigation/viewer/at (Firebase's own time) every VIEWER_BEAT_MS, and at once when it comes (back) into view. ESP1 (web
+ * v.4 of 23 Nov 2026, live_watch.h) reads irrigation/viewer every 6 s anyway; a new `at` makes it report every 10 s (15 s
+ * while it works on a watering) and soon after a pump or its state changes, until 75 s after the last beat it saw, and it
+ * says so in meta.watched. A hidden page (another tab, a minimised window, a locked phone) doesn't beat, so with nobody
+ * watching ESP1 is back to one report a minute. Older ESP1 builds ignore viewer/at. The rules take `at` only as Firebase's
+ * time of the last minute, from approved accounts. */
+const VIEWER_BEAT_MS = 30000;
+let lastViewerBeatAt = 0;
+function beatViewer(atOnce) {
+  if (!db || !auth?.currentUser || !isApprovedUser() || databaseAccessDenied || !firebaseConnected) return;
+  const tick = Date.now();
+  if (!atOnce && tick - lastViewerBeatAt < VIEWER_BEAT_MS) return;
+  lastViewerBeatAt = tick;
+  db.ref("irrigation/viewer").update({ at: firebase.database.ServerValue.TIMESTAMP }).catch(error => {
+    console.warn("irrigation/viewer/at", error);
+  });
+}
+
+// From the 1 s tick and on visibility changes: show Refresh to the accounts that may use it, tell ESP1 this page watches
+// (beatViewer()), ask for a report when the page comes (back) into view, and check the link with a ping when ESP1's
+// regular report is overdue.
 function syncAutoRefresh() {
   const allowed = Boolean(auth?.currentUser) && isApprovedUser() && !databaseAccessDenied;
   const refreshButton = document.getElementById("refreshBtn");
   if (refreshButton) refreshButton.hidden = !allowed;
   const visible = allowed && document.visibilityState === "visible";
   const now = Date.now();
+  if (visible) beatViewer(!pageWasVisible);
   if (visible && !pageWasVisible) {
-    lastAutoRefreshAt = now;
-    askForReport();
-  } else if (visible && firebaseConnected && !refreshAskedAt && now - lastAutoRefreshAt >= AUTO_REFRESH_MIN_GAP_MS) {
+    // Not when the report on screen is under REPORT_FRESH_ENOUGH_MS old (20 Nov 2026): every tab switch on every open page
+    // asked ESP1 for one more full ~6 KB report, which with a few viewers was several extra reports a minute.
+    const stamp = Number(liveData.meta?.updatedAt || 0);
+    if (!stamp || serverNow() - stamp >= REPORT_FRESH_ENOUGH_MS) askForReport();
+  } else if (visible && firebaseConnected && !refreshAskedAt && now - lastAutoPingAt >= LINK_PING_EVERY_MS) {
     const stamp = Number(liveData.meta?.updatedAt || 0);
     const every = Number(liveData.meta?.refreshMs || 60000);
-    if (stamp && serverNow() - stamp > every + 30000) { lastAutoRefreshAt = now; askForReport(); }
+    const overdue = stamp && serverNow() - stamp > every + 30000;
+    const answer = esp1AnswerAt();
+    const answeredLately = answer && serverNow() - answer < LINK_PING_EVERY_MS;
+    if (overdue && !answeredLately && !pendingLinkPing()) { lastAutoPingAt = now; sendLinkPing(); }
   }
   pageWasVisible = visible;
+  syncLinkPings();
 }
 document.addEventListener("visibilitychange", syncAutoRefresh);
 
@@ -6905,44 +8184,70 @@ function requestRefresh() {
   const button = document.getElementById("refreshBtn");
   refreshAskedAt = serverNow();
   refreshBaseStamp = Number(liveData.meta?.updatedAt || 0);
+  refreshBaseAnswer = esp1AnswerAt();
+  refreshAnsweredAt = 0;
   // The label has its own span since 18 Nov 2026: the button also holds Simple mode's icon.
   if (button) { button.disabled = true; (button.querySelector(".refresh-label") || button).textContent = "Refreshing…"; }
-  refreshStatusText(liveData.meta?.linkMode === "busy"
-    ? "Asking ESP1 for a fresh report… The rig is working on a watering, so it may take up to 20 s."
-    : "Asking ESP1 for a fresh report…");
-  askForReport().then(ok => {
-    if (!ok) finishRefresh(false, "Couldn't ask ESP1: this account may not be allowed, or the connection dropped.");
+  refreshStatusText("Asking ESP1…");
+  // Both requests at once (19 Nov 2026): the report brings the data, the ping's answer shows ESP1 is connected.
+  Promise.all([askForReport(), sendLinkPing()]).then(([reportAsked, pingId]) => {
+    if (!reportAsked && !pingId) finishRefresh(false, "Couldn't ask ESP1: this account may not be allowed, or the connection dropped.");
   });
   // Re-read what Firebase already holds, so the page is current even before ESP1 answers.
   liveRef?.once("value").then(snapshot => {
     liveData = snapshot.val() || {};
     lastKnownFresh = deviceIsFresh();
     lastKnownDelayed = deviceDelayMs() > 0;
+    lastKnownOnline = esp1Online();
     updateDashboard();
     setText("liveAge", liveAgeText());
     syncConnection();
     syncControlAvailability();
+    syncRefreshProgress();
   }).catch(() => {});
   if (refreshTimeout) clearTimeout(refreshTimeout);
   refreshTimeout = setTimeout(() => finishRefresh(false), refreshWaitMs());
 }
 
-function finishRefresh(answered, message) {
+// From both listeners while a Refresh is out: ESP1's answer first (a status on the ping, ~3 s), then its report.
+function syncRefreshProgress() {
+  if (!refreshAskedAt) return;
+  if (Number(liveData.meta?.updatedAt || 0) > refreshBaseStamp) { finishRefresh(true); return; }
+  const answer = esp1AnswerAt();
+  if (!refreshAnsweredAt && answer > refreshBaseAnswer && answer >= refreshAskedAt - 1000) {
+    refreshAnsweredAt = answer;
+    const took = Math.max(0, answer - refreshAskedAt);
+    refreshStatusText(liveData.meta?.linkMode === "busy"
+      ? `ESP1 answered in ${(took / 1000).toFixed(1)} s: it's connected. Its report follows (up to 30 s while the system works on a watering)…`
+      : `ESP1 answered in ${(took / 1000).toFixed(1)} s: it's connected. Its report follows…`);
+    syncFreshness();
+    syncControlAvailability();
+  }
+}
+
+function finishRefresh(gotReport, message) {
   if (!refreshAskedAt) return;
   const took = Math.max(0, serverNow() - refreshAskedAt);
+  const answeredIn = refreshAnsweredAt ? Math.max(0, refreshAnsweredAt - refreshAskedAt) : 0;
+  const answered = Boolean(refreshAnsweredAt);
   refreshAskedAt = 0;
+  refreshAnsweredAt = 0;
   if (refreshTimeout) { clearTimeout(refreshTimeout); refreshTimeout = null; }
   const button = document.getElementById("refreshBtn");
   if (button) { button.disabled = false; (button.querySelector(".refresh-label") || button).textContent = "Refresh"; }
-  if (answered) refreshStatusText(`Fresh report from ESP1 in ${(took / 1000).toFixed(1)} s`, 8000);
-  else refreshStatusText(message || "No new report from ESP1 yet: it may be offline (often a weak Wi-Fi signal at the rig) or busy. Its next regular report will still come.", 15000);
+  if (gotReport) refreshStatusText(`Fresh report from ESP1 in ${(took / 1000).toFixed(1)} s`, 8000);
+  else if (message) refreshStatusText(message, 15000);
+  // Connected, report lost on the way (19 Nov 2026): ESP1 counts as online; the numbers stay as old as they say.
+  else if (answered) refreshStatusText(`ESP1 is connected (it answered in ${(answeredIn / 1000).toFixed(1)} s), but its full report didn't get through: often weak Wi-Fi or low memory at the system. The controls work; the numbers are from its last report. Its next regular report will still come.`, 20000);
+  else refreshStatusText(`No answer from ESP1 in ${Math.round(took / 1000)} s: it isn't connected to Firebase (${esp1HeardText()}). If this lasts, restart ESP1 at the system: the power, or its LCD menu.`, 20000);
 }
 document.getElementById("refreshBtn")?.addEventListener("click", requestRefresh);
 
 /* ---- SD card logs (2026-11-17: the Supabase upload expired; the daily CSV now comes through Firebase) ---------------
  * ESP1 puts each day under logs/files/<yyyymmdd>/<nnnn> (pieces of ~6 KB; 12 KB before 17 Nov evening) with logs/index/<yyyymmdd> saying how far it
  * got. The list follows logs/index live; Download joins the pieces into the CSV; "Upload from the rig" writes
- * irrigation/logRequest, which ESP1 polls every 10 s. Operators and the privileged tier only (the rules agree). */
+ * irrigation/logRequest, which ESP1 polls every 30 s (FB_LOGREQ_POLL_MS; every 10 s only on 17-18 Nov 2026 f). Operators
+ * and the privileged tier only (the rules agree). */
 let logsRef = null, logsIndex = {}, logsDenied = false;
 
 function logDayLabel(day) {
@@ -6984,12 +8289,12 @@ function logStateText(entry) {
   switch (entry?.state) {
     case "done": {
       const kb = Number(entry.size || 0) / 1024;
-      return `${kb > 0 && kb < 1 ? "Under 1" : kb.toFixed(0)} KB${entry.partial ? " (the day so far)" : ""}, sent${when}`;
+      return `${kb > 0 && kb < 1 ? "Under 1" : kb.toFixed(0)} KB${entry.partial ? " (the day so far)" : ""}, ${entry.sync === "auto" ? "kept up to date by ESP1" : "sent"}${when}`;
     }
     case "uploading": return logUploadStalled(entry)
-      ? `Stopped while being sent${when}. Ask again with Upload from the rig`
-      : `Being sent from the rig${when}…`;
-    case "missing":   return `Not on the rig's SD card${when}`;
+      ? `Stopped while being sent${when}. Ask again with Upload from the system`
+      : `Being sent from the system${when}…`;
+    case "missing":   return `Not on the system's SD card${when}`;
     case "failed":    return `Sending failed${when}; ESP1 tries again`;
     default:          return rawText(entry?.state, "Unknown");
   }
@@ -7000,7 +8305,7 @@ function renderLogs() {
   if (!list) return;
   const days = Object.keys(logsIndex).filter(day => /^\d{8}$/.test(day)).sort().reverse();
   if (!days.length) {
-    list.innerHTML = `<li class="muted">No logs here yet. Finished days arrive after midnight; use Upload from the rig for one now.</li>`;
+    list.innerHTML = `<li class="muted">No logs here yet. Finished days arrive after midnight; use Upload from the system for one now.</li>`;
     return;
   }
   list.innerHTML = days.map(day => {
@@ -7013,14 +8318,19 @@ function renderLogs() {
 
 async function downloadLog(day, button) {
   if (!db) return;
-  const label = button ? button.textContent : "Download";
-  if (button) { button.disabled = true; button.textContent = "Downloading…"; }
+  // A button with an icon keeps it: only its .btn-label changes (19 Nov 2026, Download today's log).
+  const labelEl = button ? (button.querySelector(".btn-label") || button) : null;
+  const label = labelEl ? labelEl.textContent : "Download";
+  if (button) { button.disabled = true; labelEl.textContent = "Downloading…"; }
   try {
     const snapshot = await db.ref(`logs/files/${day}`).once("value");
     const pieces = snapshot.val() || {};
-    // Pieces are 0000, 0001, ...: joined in number order, whatever form Firebase hands the list back in.
-    const keys = Object.keys(pieces).sort((a, b) => Number(a) - Number(b));
-    if (!keys.length) { setText("logsNote", `${logDayLabel(day)}: no data in Firebase. Use Upload from the rig.`); return; }
+    // Pieces are 0000, 0001, ...: joined in number order, whatever form Firebase hands the list back in. When the index
+    // says how many make up the copy (`chunks`), only those: an older, longer copy can't leave its tail behind.
+    const chunks = Number(logsIndex[String(day)]?.chunks);
+    const keys = Object.keys(pieces).sort((a, b) => Number(a) - Number(b))
+      .filter(key => !(Number.isInteger(chunks) && chunks > 0) || Number(key) < chunks);
+    if (!keys.length) { setText("logsNote", `${logDayLabel(day)}: no data in Firebase. Use Upload from the system.`); return; }
     const text = keys.map(key => String(pieces[key] ?? "")).join("");
     const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
     const link = document.createElement("a");
@@ -7031,7 +8341,8 @@ async function downloadLog(day, button) {
   } catch (error) {
     setText("logsNote", `${logDayLabel(day)}: download failed (${error.code || error.message || "unknown error"}).`);
   } finally {
-    if (button) { button.disabled = false; button.textContent = label; }
+    if (button) { button.disabled = false; labelEl.textContent = label; }
+    renderLogToday();
   }
 }
 
@@ -7040,7 +8351,7 @@ function sendLogRequest(day, noteId) {
   if (!db) return Promise.resolve(false);
   return db.ref("irrigation/logRequest").set({ day, at: firebase.database.ServerValue.TIMESTAMP })
     .then(() => {
-      setText(noteId, `Asked the rig for ${logDayLabel(day)}. It is sent as it goes (about 2–3 minutes per megabyte); ESP1 checks every 10 seconds.`);
+      setText(noteId, `Asked the system for ${logDayLabel(day)}. It is sent as it goes (about 2–3 minutes per megabyte); ESP1 checks for a request every 30 seconds.`);
       return true;
     })
     .catch(error => {
@@ -7076,9 +8387,9 @@ function selectedLogDay() {
 }
 
 function logRequestBlockReason() {
-  if (!deviceIsFresh()) return "ESP1 isn't reporting, so it can't be asked.";
+  if (!esp1Online()) return "ESP1 isn't connected, so it can't be asked.";
   const state = liveData.system?.state || "";
-  if (!["IDLE_STATE", "SAFE_MODE"].includes(state)) return `Only while the rig is idle (it reports ${state || "nothing"}).`;
+  if (!["IDLE_STATE", "SAFE_MODE"].includes(state)) return `Only while the system is idle (it reports ${state || "nothing"}).`;
   if (liveData.system?.masterWorkOrderActive || liveData.diagnostics?.system?.workOrderActive) return "Only while no run is in progress.";
   const a = liveData.actuators || {};
   if (a.transferRunning || a.boosterRunning || a.mixerRunning) return "Only while no pump is running.";
@@ -7086,11 +8397,14 @@ function logRequestBlockReason() {
   return "";
 }
 
-// A request for `day` is on its way: asked in the last 30 s, or ESP1 is sending it now.
+// A request for `day` is on its way: asked in the last LOG_ASK_PICKUP_MS, or ESP1 is sending it now. 45 s, not 30 s
+// (23 Nov 2026): ESP1 reads the request up to 30 s after it is written, starts the upload up to 5 s after that, and only
+// then marks the day "uploading", so at 30 s the button came back on (and the day read "NOT SENT") just before it did.
+const LOG_ASK_PICKUP_MS = 45000;
 function logDayBeingSent(day) {
   const entry = logsIndex[String(day)];
   if (entry?.state === "uploading" && !logUploadStalled(entry)) return true;
-  return logAskedDay === day && serverNow() - logAskedAt < 30000 && entry?.state !== "done";
+  return logAskedDay === day && serverNow() - logAskedAt < LOG_ASK_PICKUP_MS && entry?.state !== "done";
 }
 
 function renderLogRequest() {
@@ -7114,7 +8428,31 @@ function renderLogRequest() {
     : state === "uploading" ? (stalled ? "STOPPED" : "SENDING")
     : state === "failed" ? "FAILED" : state === "missing" ? "NOT ON CARD" : asked ? "ASKED" : "NOT SENT"}`,
     state === "done" ? "active" : (state === "uploading" && !stalled) || asked ? "warn" : state === "failed" || stalled ? "danger" : "off");
+  renderLogToday();
 }
+
+// "Download today's log" (19 Nov 2026): what the website already holds for the rig's today, never a request. ESP1 Plan B
+// keeps it current by itself, adding only the new lines (index `sync: "auto"`); 18h only sends it when asked.
+function renderLogToday() {
+  const button = document.getElementById("logTodayBtn");
+  if (!button) return;
+  const today = todayLogDay();
+  const entry = logsIndex[String(today)];
+  const size = Number(entry?.size || 0);
+  const at = Number(entry?.at || 0);
+  const ready = entry?.state === "done" && size > 0;
+  if (button.querySelector(".btn-label")?.textContent !== "Downloading…") button.disabled = !ready;
+  const kb = size / 1024;
+  const sizeText = `${kb > 0 && kb < 1 ? "under 1" : kb.toFixed(0)} KB`;
+  const when = at ? `${dateTimeText(at)} (${agoText(Math.max(0, serverNow() - at))})` : "";
+  setText("logTodayNote", ready
+    ? `On the website: ${sizeText}, up to ${when}. ${entry.sync === "auto"
+      ? "ESP1 adds the new lines by itself every hour, and soon after a run or a fault."
+      : "Sent when someone pressed Upload from the system. ESP1's next firmware (Plan B) keeps it up to date by itself."}`
+    : entry?.state === "uploading" ? `Being sent from the system now${at ? `, since ${agoText(Math.max(0, serverNow() - at))}` : ""}…`
+    : "Today's log isn't on the website yet. ESP1's next firmware (Plan B) sends it by itself every hour; until it is on the system, use Upload from the system below.");
+}
+document.getElementById("logTodayBtn")?.addEventListener("click", event => downloadLog(String(todayLogDay()), event.currentTarget));
 
 function requestLogUpload() {
   const day = selectedLogDay();
@@ -7144,8 +8482,9 @@ setInterval(() => {
   // no Firebase write happens at the exact expiry moment, so nothing else would re-check this. 15 s
   // granularity matches the existing staleness-recheck cadence this tick already runs.
   refreshOperatorUI();
-  // A queued row's age warning has to appear without waiting for a command update that may never come.
-  if (commandData.some(command => command.status === "queued")) renderCommandHistory();
+  // A queued row's age warning, and "no final answer" on a row ESP1 never finished (23 Nov 2026), have to appear without
+  // waiting for a command update that may never come.
+  if (commandData.some(command => ["queued", "received", "accepted"].includes(command.status))) renderCommandHistory();
 }, 15000);
 
 // 1 s tick: the armed-run countdown has to move between snapshots (ESP1 publishes every 20-60 s),
@@ -7154,16 +8493,19 @@ setInterval(() => {
 setInterval(() => {
   syncFreshness();
   setText("liveAge", liveAgeText());   // the age moves every second
-  syncAutoRefresh();                   // Refresh button, and a report asked for on opening / when one is overdue
+  syncAutoRefresh();                   // Refresh button, the live beat, a report asked for on opening, the link check
   nudgeFirebaseReconnect(false);       // offline a while on screen: don't wait out the SDK's growing delay (18 Nov 2026)
   syncLogsListener();                  // the SD card logs list, for the accounts that may see it
   renderLogRequest();                  // Diagnostics > SD card logs: idle-only request, today's state
   updateForceArmed();
+  syncAutoStages();           // a new day can move a column's auto stage on (every 5 s at most)
   renderUpNext();             // the clock moves on: a watering time opens or closes, the day turns over
   if (faultAckLocalUntil && Date.now() >= faultAckLocalUntil) faultAckLocalUntil = 0;
   updateFaultBanner();
   renderTankCheck();                   // its button follows freshness and the rig's state
   renderSimpleDashboard();             // Simple mode: ages, countdowns and "unknown" when ESP1 goes quiet
+  renderAcWaits();                     // the AC pump reminders: "starting…" until the motor runs (25 Nov 2026)
+  renderSysClockFace();                // the System tab's clock face ticks between reports (26 Nov 2026)
 }, 1000);
 
 /* Info icons ------------------------------------------------------------------------------------
@@ -7174,6 +8516,8 @@ setInterval(() => {
  * Pure UI: reads no live data, sends no command, and is never nested inside an actuating button's
  * own clickable area, so it cannot itself trigger a pump/valve/relay action. */
 let infoOpenerEl = null;
+
+/* ---- Info icons and the Help tab ----------------------------------------------------------------------------------------- */
 
 function closeInfoPopover() {
   const pop = document.getElementById("infoPopover");
@@ -7264,12 +8608,20 @@ function helpEntryAllowed(entryId) {
   const entry = document.getElementById(entryId);
   return Boolean(entry) && helpAudienceAllowed(entry.dataset.for);
 }
+// Simple mode (25 Nov 2026, the owner: "summarize everything, only the essentials"): Help starts with the guides and the
+// plain words; the technical entries (data-detail in index.html) wait behind "Show all topics". A search, or an (i)
+// icon's "Read more", still reaches every entry.
+let helpShowAll = false;
 function filterHelp(query) {
   const words = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const short = uiMode() === "simple" && !helpShowAll && !words.length;
   let shown = 0;
+  let folded = 0;
   document.querySelectorAll("#help .help-item").forEach(item => {
     const allowed = helpAudienceAllowed(item.dataset.for);
-    const match = allowed && words.every(word => item.textContent.toLowerCase().includes(word));
+    const detail = item.dataset.detail !== undefined;
+    const match = allowed && words.every(word => item.textContent.toLowerCase().includes(word)) && !(short && detail);
+    if (allowed && short && detail) folded++;
     item.hidden = !match;
     if (match) shown++;
     item.open = words.length > 0 && match;     // a search opens what it found; clearing it folds them back
@@ -7279,12 +8631,23 @@ function filterHelp(query) {
   });
   const none = document.getElementById("helpNoMatch");
   if (none) none.hidden = !words.length || shown > 0;
+  const more = document.getElementById("helpShowAll");
+  if (more) {
+    more.hidden = !helpShowAll && !folded;
+    more.setAttribute("aria-expanded", String(helpShowAll));
+    sSet("helpShowAllText", helpShowAll ? "Show only the main topics" : `Show all topics (${folded} more)`);
+  }
 }
 document.getElementById("helpSearch")?.addEventListener("input", event => filterHelp(event.target.value));
+document.getElementById("helpShowAll")?.addEventListener("click", () => {
+  helpShowAll = !helpShowAll;
+  filterHelp(document.getElementById("helpSearch")?.value || "");
+});
 
 function openHelpEntry(entryId) {
   const entry = document.getElementById(entryId);
   if (!entry || !helpEntryAllowed(entryId)) return;
+  if (entry.dataset.detail !== undefined && !helpShowAll) { helpShowAll = true; filterHelp(""); }   // Simple's short list
   const search = document.getElementById("helpSearch");
   if (search?.value) { search.value = ""; filterHelp(""); }   // a leftover search could be hiding it
   document.querySelector('.tab[data-view="help"]')?.click();
@@ -7325,6 +8688,10 @@ function applyUiMode(mode, { save = false, focus = false } = {}) {
   if (next === "simple" && document.querySelector(".tab.active")?.classList.contains("complete-tab")) {
     document.querySelector('.tab[data-view="dashboard"]')?.click();
   }
+  // 25 Nov 2026: the plan's default and Help's short list follow the mode.
+  syncDashPlanToggle();
+  renderDashPlan();
+  filterHelp(document.getElementById("helpSearch")?.value || "");
   renderSimpleDashboard();
 }
 
@@ -7442,7 +8809,9 @@ function simpleSituation() {
   if (!firebaseConnected) return { tone: "lost", icon: "si-unlink", title: "Connection lost", text: "This browser has lost its connection, so what the system is doing now is unknown. The numbers below are the last ones received." };
   // No running age in this sentence: the card is a live region, and the age (in the Controller chip) changes every
   // minute, which would make a screen reader repeat the whole card.
-  if (!deviceIsFresh()) return { tone: "lost", icon: "si-unlink", title: "Controller not reporting", text: "It has stopped sending reports, so what the system is doing now is unknown. The numbers below are from its last report." };
+  // Connected, old report (19 Nov 2026): online, but what it is doing right now is only as new as that report.
+  if (!deviceIsFresh() && esp1Online()) return { tone: "warn", icon: "si-clock", title: "Connected, report delayed", text: "The controller answers, but its full report hasn't come through (often weak Wi-Fi or low memory at the system). Controls work; the numbers below are from its last report." };
+  if (!deviceIsFresh()) return { tone: "lost", icon: "si-unlink", title: "Controller not connected", text: "It isn't answering, so what the system is doing now is unknown. The numbers below are from its last report." };
   const bad = [];
   const warn = [];
   if (d.fault?.held) bad.push("A problem stopped the system and is waiting for someone to decide what to do. See the red banner at the top.");
@@ -7451,29 +8820,27 @@ function simpleSituation() {
   if (d.esp2?.communicationLost) bad.push("The controller has lost contact with the pump board (ESP2).");
   if (hasValue(d.nano?.lastSampleAgeMs) && ageFlag(d.nano.lastSampleAgeMs) !== "ok") bad.push("The sensor board (Nano) has stopped sending readings.");
   if (d.peripherals?.rtcOk === false || sys.rtcOk === false) bad.push("The controller's clock isn't working, so its watering times can't be trusted.");
-  if (d.power?.batteryCritical) bad.push("The battery is critically low.");
   if (run.active && run.phase === "error") bad.push("The last run stopped with a problem. The controller's screen says what happened.");
   if (actuationsAreOff()) warn.push("Pumps and valves are switched off, so nothing runs, not even the schedule.");
   const res = liveData.sensors?.reservoirLevel;
   if (hasValue(res) && Number(res) < resPausePercent()) warn.push(`The reservoir is below ${resPausePercent()} %, so watering waits until it is refilled.`);
-  if (d.power?.batteryLow && !d.power?.batteryCritical) warn.push("The battery is low.");
-  // Too wet (18 Nov 2026): a warning, never a stop.
+  // Too wet (18 Nov 2026): a warning, never a stop. (25 Nov 2026, the owner: no "Check for a leak or a stuck valve.")
   const wet = ["A", "B", "C"].filter(id => simpleSoilState(id).tone === "wet");
-  if (wet.length) warn.push(`Column ${columnList(wet)} ${wet.length > 1 ? "are" : "is"} too wet. Check for a leak or a stuck valve.`);
+  if (wet.length) warn.push(`${zoneNamesText(wet)} ${wet.length > 1 ? "are" : "is"} too wet.`);
   const more = n => n > 0 ? ` (${n} more thing${n === 1 ? "" : "s"} to check in Complete mode.)` : "";
   if (bad.length) return { tone: "bad", icon: "si-stop", title: "Attention needed", text: bad[0] + more(bad.length + warn.length - 1) };
   const running = run.active && (run.phase === "starting" || run.phase === "running");
   if (running) {
     const what = run.operation === "fertigation" ? "Feeding" : "Watering";
-    return { tone: "run", icon: "si-drop", title: "System is running", text: `${what} column ${rawText(run.zone, "?")}: ${lowerFirst(simpleStageText(run))}.${warn.length ? ` Also: ${warn[0]}` : ""}` };
+    return { tone: "run", icon: "si-drop", title: "System is running", text: `${what} ${zoneNamesText(run.zone) || "a zone"}: ${lowerFirst(simpleStageText(run))}.${warn.length ? ` Also: ${warn[0]}` : ""}` };
   }
   if (simpleTesting()) return { tone: "warn", icon: "si-hand", title: "Testing in progress", text: "Someone is testing the pumps and valves by hand. Scheduled watering waits until the test is closed." };
   if (warn.length) return { tone: "warn", icon: "si-alert", title: "Attention needed", text: warn[0] + more(warn.length - 1) };
   if (["BOOT_STATE", "STARTUP_SYNC", "RECOVERY_STATE"].includes(sys.state)) {
     return { tone: "warn", icon: "si-clock", title: "Getting ready", text: `${(STATE_BUSY_TEXT[sys.state] || "ESP1 is starting up").replace(/^ESP1/, "The controller")}.` };
   }
-  if (run.active && run.phase === "finishing") return { tone: "ok", icon: "si-check", title: "Watering finished", text: `Column ${rawText(run.zone, "?")} has just been ${run.operation === "fertigation" ? "fed" : "watered"}. All pumps are off.` };
-  return { tone: "ok", icon: "si-check", title: "System is idle", text: "All pumps are off. It waters each column at its watering time when the soil is dry." };
+  if (run.active && run.phase === "finishing") return { tone: "ok", icon: "si-check", title: "Watering finished", text: `${zoneNamesText(run.zone) || "The zone"} has just been ${run.operation === "fertigation" ? "fed" : "watered"}. All pumps are off.` };
+  return { tone: "ok", icon: "si-check", title: "System is idle", text: "All pumps are off. It waters each zone at its watering time when the soil is dry." };
 }
 
 // The reservoir or mixing tank card.
@@ -7508,17 +8875,20 @@ function simpleSoilState(id) {
   const pct = Math.min(100, Math.max(0, Number(z.moisture)));
   if (live) {
     const booster = Boolean(liveData.actuators?.boosterRunning);
+    // AC on (25 Nov 2026): the booster's step can begin 10-30 s before its motor runs (the selector switches first).
+    const ac = acPumpNow();
+    if (booster && ac !== null && ac !== "BOOSTER") return { tone: "flow", word: "Pump starting", say: "The booster pump is starting: the pump selector switches first, then the water flows to it.", pct };
     return { tone: "flow", word: booster ? "Being watered" : "Water being prepared", say: booster ? "Water is flowing to it now." : "Its water is being prepared in the mixing tank.", pct };
   }
   // Too wet (18 Nov 2026, the owner's Overwatered line): a warning only, nothing stops.
-  if (pct >= wet) return { tone: "wet", word: "Too wet", pct, say: `Wetter than ${wet} %: too much water. Check for a leak or a stuck valve.` };
+  if (pct >= wet) return { tone: "wet", word: "Too wet", pct, say: `Wetter than ${wet} %: too much water.` };
   // A Manual day (ESP1 from 18 Nov 2026): no scheduled run, so don't promise one.
   const manualToday = lines.operationToday === "MANUAL";
   if (pct < start) return { tone: "dry", word: "Needs water", pct, say: manualToday
     ? `Drier than ${start} %. Manual today: use Water a column now.`
     : `Drier than ${start} %: watered at its next watering time.` };
-  if (hasValue(target) && pct < Number(target)) return { tone: "low", word: "Below target", say: `Moist enough, but under the crop's ${Number(target)} %.`, pct };
-  return { tone: "ok", word: hasValue(target) ? "On target" : "Moist enough", say: hasValue(target) ? `At or above the crop's ${Number(target)} %.` : `Wetter than ${start} %: no water needed.`, pct };
+  if (hasValue(target) && pct < Number(target)) return { tone: "low", word: "Below target", say: `Moist enough, but under its target of ${Number(target)} %.`, pct };
+  return { tone: "ok", word: hasValue(target) ? "On target" : "Moist enough", say: hasValue(target) ? `At or above its target of ${Number(target)} %.` : `Wetter than ${start} %: no water needed.`, pct };
 }
 
 function renderSimpleSoil(stale) {
@@ -7526,6 +8896,7 @@ function renderSimpleSoil(stale) {
     const s = simpleSoilState(id);
     const zone = activeZones.find(item => item.id === id);
     const crop = zone ? zoneCrop(zone) : {};
+    sSet(`sColName${id}`, zoneShownName(id));
     sSet(`sColCrop${id}`, crop.crop ? `${crop.crop.name}${crop.stage ? `, ${crop.stage.name.toLowerCase()}` : ""}` : "");
     sSet(`sColPct${id}`, s.pct === null ? "--" : `${Math.round(s.pct)} %`);
     sSet(`sColState${id}`, s.word);
@@ -7537,7 +8908,7 @@ function renderSimpleSoil(stale) {
   // Each column's own Soil start since 18 Nov 2026 (b); one number when they all agree.
   const starts = ["A", "B", "C"].filter(id => zoneSettings(id).enabled || !zoneSettings(id).known).map(id => [id, zoneStartPercent(id)]);
   const same = starts.every(([, v]) => v === starts[0]?.[1]);
-  sSet("sSoilHint", !starts.length ? "No column is switched on."
+  sSet("sSoilHint", !starts.length ? "No zone is switched on."
     : same ? `Watered at its time when drier than ${starts[0][1]} %.`
     : `Watered at its time when drier than: ${starts.map(([id, v]) => `${id} ${v} %`).join(" · ")}.`);
 }
@@ -7551,11 +8922,12 @@ function renderSimpleActivity(fresh) {
   if (!liveData.meta?.updatedAt) { title = "Waiting for the system"; text = "The controller hasn't reported yet."; }
   else if (!fresh) {
     title = "Unknown right now"; tone = "lost";
-    text = run.active ? `Its last report showed column ${rawText(run.zone, "?")} being ${run.operation === "fertigation" ? "fed" : "watered"}. This page can't tell whether that is still going.`
-      : "The controller isn't reporting, so this page can't tell what it is doing.";
+    text = run.active ? `Its last report showed ${zoneNamesText(run.zone) || "a zone"} being ${run.operation === "fertigation" ? "fed" : "watered"}. This page can't tell whether that is still going.`
+      : esp1Online() ? "The controller is connected, but its full report is late, so this page can't tell what it is doing right now."
+      : "The controller isn't connected, so this page can't tell what it is doing.";
   } else if (run.active && (run.phase === "starting" || run.phase === "running")) {
     tone = "run";
-    title = `${run.operation === "fertigation" ? "Feeding" : "Watering"} column ${rawText(run.zone, "?")}`;
+    title = `${run.operation === "fertigation" ? "Feeding" : "Watering"} ${zoneNamesText(run.zone) || "a zone"}`;
     const step = hasValue(run.stageOrdinal) && hasValue(run.stageTotal) ? ` (step ${run.stageOrdinal} of ${run.stageTotal})` : "";
     text = `${simpleStageText(run)}${step}.`;
     // As on the Complete dashboard (updateRunProgress()): the Release stage under way counts toward the total.
@@ -7567,7 +8939,7 @@ function renderSimpleActivity(fresh) {
     }
   } else if (run.active && run.phase === "finishing") {
     tone = "ok"; title = "Just finished";
-    text = `Column ${rawText(run.zone, "?")} has been ${run.operation === "fertigation" ? "fed" : "watered"}. All pumps are off.`;
+    text = `${zoneNamesText(run.zone) || "The zone"} has been ${run.operation === "fertigation" ? "fed" : "watered"}. All pumps are off.`;
   } else if (run.active && run.phase === "error") {
     tone = "bad"; title = "Last run stopped";
     text = "The last run stopped with a problem. The controller's screen says what happened.";
@@ -7577,7 +8949,7 @@ function renderSimpleActivity(fresh) {
     text = d.actuator?.pumpTestActive && ex >= 0 ? `${EXERCISE_PUMPS[ex]}: a short run to keep it healthy (pump exercise).` : "Someone is testing the pumps and valves. Scheduled watering waits.";
   } else if (forceArmedInfo) {
     tone = "run"; title = "Forced run counting down";
-    text = `Column ${rawText(forceArmedInfo.columns, "?")}, ${numberText(forceArmedInfo.liters, 1, "L")}, starts in ${Math.max(0, forceArmedInfo.left)} s. Cancel it on Controls.`;
+    text = `${zoneNamesText(forceArmedInfo.columns) || "A zone"}, ${numberText(forceArmedInfo.liters, 1, "L")}, starts in ${Math.max(0, forceArmedInfo.left)} s. Cancel it on Controls.`;
   } else {
     tone = "ok"; title = "Nothing running"; text = "All pumps are off.";
   }
@@ -7609,7 +8981,8 @@ function renderSimpleNext(fresh) {
   let what = "--", when = "Waiting for the controller's report.", note = "";
   if (liveData.system && !now) { when = "Unknown"; note = "The controller's clock can't be read, so its watering times are unknown."; }
   else if (now) {
-    const items = upNextItems(now).filter(item => !/exercise$/.test(item.what));
+    // Waterings only (a zone's, or a forced run), not the pump exercises.
+    const items = upNextItems(now).filter(item => item.id || item.forced);
     const next = items.find(item => item.forced || item.at >= 0);
     const manual = items.filter(item => item.at < 0 && item.day.getTime() === dayStart(now).getTime()).map(item => item.what);
     if (next) {
@@ -7621,9 +8994,9 @@ function renderSimpleNext(fresh) {
       what = "Nothing planned";
       when = "No watering time ahead";
       const on = ["A", "B", "C"].map(zoneSettings).filter(s => s.known && s.enabled);
-      note = on.length ? "" : "No column is switched on.";
+      note = on.length ? "" : "No zone is switched on.";
     }
-    if (manual.length) note = `${note}${note ? " " : ""}${columnList(manual.map(w => w.replace(/^Column /, "")))} ${manual.length === 1 ? "is" : "are"} not watered by the schedule today.`;
+    if (manual.length) note = `${note}${note ? " " : ""}${columnList(manual)} ${manual.length === 1 ? "is" : "are"} not watered by the schedule today.`;
     const block = simpleNextBlockText();
     if (block) note = `${block} ${note}`.trim();
   }
@@ -7640,10 +9013,9 @@ function renderSimpleMore(fresh) {
   sSet("sLux", hasValue(s.lightLevel) ? `${Math.round(Number(s.lightLevel)).toLocaleString()} lux` : "--");
   sSet("sPh", numberText(s.waterPH, 1).replace("Unavailable", "--"));
   sSet("sEc", numberText(s.waterEC, 2, "mS/cm").replace("Unavailable", "--"));
-  sSet("sBattV", numberText(s.batteryVoltage, 1, "V").replace("Unavailable", "--"));
-  sSet("sSolarToday", numberText(s.solarEnergyTodayWh, 0, "Wh").replace("Unavailable", "--"));
-  sSet("sBatt2", numberText(s.secondaryBatteryPercent, 0, "%").replace("Unavailable", "--"));
   const stamp = Number(liveData.meta?.updatedAt || 0);
+  // Simple mode only again since 26 Nov 2026 (the owner: "In complete mode dashboard, remove the more information"):
+  // Complete mode has every reading under All readings.
   sSet("sMoreFoot", !stamp ? "Waiting for the controller's first report."
     : `${fresh ? "From the controller's latest report" : "From the controller's last report"}, ${formatAge(Math.max(0, serverNow() - stamp))} ago. pH and EC are measured in the mixing tank. Every reading is in Complete mode.`);
 }
@@ -7660,7 +9032,7 @@ function renderSimpleDashboard() {
   sSet("sStatusTitle", sit.title);
   sSet("sStatusText", sit.text);
 
-  // The chips: the controller's link, solar and battery.
+  // The chip: the controller's link (the solar and battery chips left on 25 Nov 2026).
   const link = !stamp ? { tone: "wait", icon: "si-wifi", text: databaseListenersAttached ? "No report yet" : "Connecting…" }
     : !firebaseConnected ? { tone: "bad", icon: "si-unlink", text: "This browser is offline" }
     : fresh && deviceDelayMs() ? { tone: "warn", icon: "si-wifi", text: "Delayed" }   // 18 Nov 2026; the age is below it
@@ -7673,13 +9045,6 @@ function renderSimpleDashboard() {
   const ageMs = Math.max(0, serverNow() - stamp);
   sSet("sLinkAge", !stamp || !fresh ? "" : `${ageMs < 2000 ? "Just now" : `${formatAge(ageMs)} ago`} · ${linkPaceText()}`);
   const sensors = liveData.sensors || {};
-  const last = stale ? " · last known" : "";
-  sSet("sSolar", hasValue(sensors.solarPower) ? `${numberText(sensors.solarPower, 1, "W")}${last}` : "No reading");
-  const power = liveData.diagnostics?.power || {};
-  const battWord = power.batteryCritical ? " · critical" : power.batteryLow ? " · low" : "";
-  sSet("sBattery", hasValue(sensors.batteryPercent) ? `${numberText(sensors.batteryPercent, 0, "%")}${battWord}${last}` : "No reading");
-  sTone("sChipBattery", stale || !hasValue(sensors.batteryPercent) ? "none" : power.batteryCritical ? "bad" : power.batteryLow ? "warn" : "ok");
-  sTone("sChipSolar", stale || !hasValue(sensors.solarPower) ? "none" : "solar");
 
   // The two tanks.
   const rawTank = liveData.diagnostics?.sensorsRaw?.tank || {};
@@ -7708,21 +9073,29 @@ function renderSimpleDashboard() {
  * which day is manual or automatic ... In default it shows, but I can hide it"). A month, by ESP1's own date, each day
  * with every switched-on column in green (Automatic) or amber (Manual), and the letter on it so colour is never the only
  * sign. Read-only: the plan is changed in a column's Edit settings. Shown unless hidden with the Plan button; that choice
- * stays in this browser only (localStorage "planHidden"). */
-const PLAN_HIDDEN_KEY = "planHidden";
+ * stays in this browser only (localStorage "dashPlanHidden"). */
+// 26 Nov 2026 (the owner: "show the watering plan in dashboard at simple mode"): shown in both modes unless hidden with
+// the button. From 25 Nov it was folded away in Simple mode; the key is new so a "hidden" saved then doesn't keep it away.
+const PLAN_HIDDEN_KEY = "dashPlanHidden";
+try { localStorage.removeItem("planHidden"); } catch { /* storage blocked */ }
 let dashPlanMonth = 0;
 let dashPlanKey = "";
-let dashPlanHidden = (() => { try { return localStorage.getItem(PLAN_HIDDEN_KEY) === "1"; } catch { return false; } })();
+// The person's own choice (true = hidden), or null when they never pressed the button: shown then.
+let dashPlanChoice = (() => { try { const v = localStorage.getItem(PLAN_HIDDEN_KEY); return v === "1" ? true : v === "0" ? false : null; } catch { return null; } })();
+function dashPlanIsHidden() { return dashPlanChoice ?? false; }
+/* ---- The watering-plan calendar on the dashboard ------------------------------------------------------------------------- */
+
 function syncDashPlanToggle() {
+  const hidden = dashPlanIsHidden();
   const card = document.getElementById("sPlanCard");
-  if (card) card.hidden = dashPlanHidden;
+  if (card && card.hidden !== hidden) { card.hidden = hidden; dashPlanKey = ""; }
   const toggle = document.getElementById("sPlanToggle");
-  if (toggle) toggle.setAttribute("aria-expanded", String(!dashPlanHidden));
-  sSet("sPlanToggleText", dashPlanHidden ? "Show plan" : "Hide plan");
+  if (toggle) toggle.setAttribute("aria-expanded", String(!hidden));
+  sSet("sPlanToggleText", hidden ? "Show plan" : "Hide plan");
 }
 document.getElementById("sPlanToggle")?.addEventListener("click", () => {
-  dashPlanHidden = !dashPlanHidden;
-  try { localStorage.setItem(PLAN_HIDDEN_KEY, dashPlanHidden ? "1" : "0"); } catch { /* storage blocked: this visit only */ }
+  dashPlanChoice = !dashPlanIsHidden();
+  try { localStorage.setItem(PLAN_HIDDEN_KEY, dashPlanChoice ? "1" : "0"); } catch { /* storage blocked: this visit only */ }
   dashPlanKey = "";
   syncDashPlanToggle();
   renderDashPlan();
@@ -7741,8 +9114,8 @@ function renderDashPlan() {
     ["A", "B", "C"].map(id => { const s = zoneSettings(id); return [s.known, s.enabled, activeZones.find(z => z.id === id)?.name]; })]);
   if (key === dashPlanKey) return;
   dashPlanKey = key;
-  sSet("sPlanNote", !known ? "" : !cols.length ? "No column is switched on."
-    : planOn ? "By the controller's own date. Change a column's days in Zone profiles, Edit settings."
+  sSet("sPlanNote", !known ? "" : !cols.length ? "No zone is switched on."
+    : planOn ? "By the controller's own date. Change a zone's days in Zone profiles, Edit settings."
     : "Every day is Automatic: Manual days need ESP1's firmware of 18 Nov 2026.");
   if (!known) { box.innerHTML = `<p class="s-hint">Waiting for the controller's report.</p>`; return; }
   const y = Math.floor(dashPlanMonth / 10000), m = Math.floor(dashPlanMonth / 100) % 100;
@@ -7760,16 +9133,16 @@ function renderDashPlan() {
     const inRange = n >= todayN && n <= lastN;
     const marks = inRange ? cols.map(([id, s]) => [id, s.operation ? operationOn(s, ymd) : "AUTOMATIC", Boolean(s.plan?.[ymd])]) : [];
     const words = `${ymdLabel(ymd)}${n === todayN ? ", today" : ""}: ${!inRange ? (n < todayN ? "already past" : "past the plan") : marks.length
-      ? marks.map(([id, op]) => `column ${id} ${OPERATION_SHORT[op]}`).join(", ") : "no column on"}`;
+      ? marks.map(([id, op]) => `${zoneShownName(id)} ${OPERATION_SHORT[op]}`).join(", ") : "no zone on"}`;
     cells.push(`<li class="dp-day${n === todayN ? " is-today" : ""}${inRange ? "" : " is-out"}"><span class="s-visually-hidden">${escapeHtml(words)}</span>` +
       `<span class="dp-num" aria-hidden="true">${d}</span><span class="dp-cols" aria-hidden="true">${marks.map(([id, op, set]) =>
         `<span class="dp-col ${op === "MANUAL" ? "is-manual" : "is-auto"}${set ? " is-set" : ""}">${id}</span>`).join("")}</span></li>`);
   }
   const dows = Array.from({ length: 7 }, (_, i) => weekdayShort(dayNumberToYmd(ymdToDayNumber(20261101) + i)));
-  // Beside the month: each column in words, its default and the days that differ from it.
+  // Beside the month: each zone in words, its default and the days that differ from it.
   const side = ["A", "B", "C"].map(id => {
     const s = zoneSettings(id);
-    const name = activeZones.find(z => z.id === id)?.name || `Column ${id}`;
+    const name = zoneShownName(id);
     let words;
     if (!s.known) words = "Not reported yet";
     else if (!s.enabled) words = "Switched off: no watering";
@@ -7783,12 +9156,13 @@ function renderDashPlan() {
     }
     const op = !s.known || !s.enabled ? "off" : s.operation === "MANUAL" ? "manual" : "auto";
     return `<li class="dp-side-row" data-op="${op}"><span class="dp-col ${op === "manual" ? "is-manual" : op === "auto" ? "is-auto" : "is-off"}" aria-hidden="true">${id}</span>` +
-      `<span><strong>${escapeHtml(name)}</strong><span class="dp-side-words">Column ${id} · ${escapeHtml(words)}</span></span></li>`;
+      // A renamed zone also says which letter it is, as the calendar marks it.
+      `<span><strong>${escapeHtml(name)}</strong><span class="dp-side-words">${name === `Zone ${id}` ? "" : `Zone ${id} · `}${escapeHtml(words)}</span></span></li>`;
   }).join("");
   box.innerHTML = `<div class="dp-main"><div class="plan-cal-head">${nav(-1, dashPlanMonth > monthOfYmd(today), "Previous month")}<span class="plan-month">${escapeHtml(title)}</span>${nav(1, dashPlanMonth < lastMonth, "Next month")}</div>` +
     `<ol class="dp-grid">${dows.map(w => `<li class="dp-dow" aria-hidden="true">${escapeHtml(w)}</li>`).join("")}${cells.join("")}</ol>` +
-    `<p class="dp-legend"><span class="dp-col is-auto">A</span>Automatic: waters when dry <span class="dp-col is-manual">A</span>Manual: no scheduled watering <span class="dp-legend-note">The letter is the column; today has a ring.</span></p></div>` +
-    `<ul class="dp-side" aria-label="Each column's plan">${side}</ul>`;
+    `<p class="dp-legend"><span class="dp-col is-auto">A</span>Automatic: waters when dry <span class="dp-col is-manual">A</span>Manual: no scheduled watering <span class="dp-legend-note">The letter is the zone; today has a ring.</span></p></div>` +
+    `<ul class="dp-side" aria-label="Each zone's plan">${side}</ul>`;
 }
 document.getElementById("sPlanCal")?.addEventListener("click", event => {
   const nav = event.target.closest("button[data-dash-plan]");
@@ -8052,6 +9426,27 @@ function simpleBottlesSvg(L) {
   }).join("");
 }
 
+// A zone's name under its bed in the picture (26 Nov 2026): two short lines at most, so names never run into each other;
+// a longer one ends in "…" and is whole in its tooltip and in the picture's description.
+function diagramNameLines(name, max = 13) {
+  const lines = [];
+  String(name).trim().split(/\s+/).filter(Boolean).forEach(word => {
+    let rest = word;
+    while (rest.length > max) { lines.push(rest.slice(0, max)); rest = rest.slice(max); }
+    const last = lines.length ? lines[lines.length - 1] : null;
+    if (last !== null && `${last} ${rest}`.length <= max) lines[lines.length - 1] = `${last} ${rest}`;
+    else if (rest) lines.push(rest);
+  });
+  return lines.length <= 2 ? lines : [lines[0], `${lines[1].slice(0, max - 1)}…`];
+}
+function setDiagramZoneName(el, name) {
+  if (!el || el.dataset.name === name) return;
+  el.dataset.name = name;
+  const x = el.getAttribute("x");
+  el.innerHTML = `<title>${escapeHtml(name)}</title>` +
+    diagramNameLines(name).map((line, i) => `<tspan x="${x}"${i ? ` dy="1.15em"` : ""}>${escapeHtml(line)}</tspan>`).join("");
+}
+
 function buildSimpleDiagram(name) {
   const host = document.getElementById("sDiagram");
   if (!host) return;
@@ -8083,7 +9478,7 @@ function buildSimpleDiagram(name) {
         <line class="s-dg-wetline" data-s-wetline="${id}" x1="${x + 6}" x2="${x + L.cols.w - 6}" y1="${top}" y2="${top}"/>
         <rect class="s-dg-col-pill" x="${cx - 28}" y="${top + L.cols.h / 2 - 12}" width="56" height="24" rx="12"/>
         <text class="s-dg-col-value" x="${cx}" y="${top + L.cols.h / 2 + 5}" text-anchor="middle" data-s-colvalue="${id}">--</text>
-        <text class="s-dg-label" x="${cx}" y="${top + L.cols.h + 20}" text-anchor="middle">Column ${id}</text>
+        <text class="s-dg-label s-dg-colname" x="${cx}" y="${top + L.cols.h + 20}" text-anchor="middle" data-s-colname="${id}"><tspan x="${cx}">Zone ${id}</tspan></text>
       </g>`;
   }).join("");
   host.innerHTML = `<svg class="s-dg s-dg-${name}" viewBox="0 0 ${L.w} ${L.h}" role="img" aria-labelledby="sDiagramDesc">
@@ -8119,9 +9514,14 @@ function updateSimpleDiagram(fresh, stale) {
   const actuators = liveData.actuators || {};
   const run = liveData.diagnostics?.runProgress || {};
   const known = Boolean(liveData.meta?.updatedAt);
-  // Only a fresh report can show anything moving (the same rule as the pump lamps).
-  const transfer = fresh && Boolean(actuators.transferRunning);
-  const booster = fresh && Boolean(actuators.boosterRunning);
+  // Only a fresh report can show anything moving (the same rule as the pump lamps). AC on (25 Nov 2026): when ESP1 reports
+  // the motor itself (actuators.acPump), water moves only once it runs, and until then its pump says "starting"; a test or
+  // an exercise that runs a pump shows too. Older firmware: the step's own flag, as before.
+  const acNow = fresh ? acPumpNow() : null;
+  const transferStep = fresh && Boolean(actuators.transferRunning);
+  const boosterStep = fresh && Boolean(actuators.boosterRunning);
+  const transfer = acNow === null ? transferStep : acNow === "TRANSFER";
+  const booster = acNow === null ? boosterStep : acNow === "BOOSTER";
   const mixer = fresh && Boolean(actuators.mixerRunning);
   const dosing = fresh && Boolean(run.active) && run.stage === "Pump Nutrients";
   const doseNow = dosing ? ["A", "B", "C"].find(k => Number(run.dosesMl?.[k]?.target) > Number(run.dosesMl?.[k]?.delivered || 0)) || null : null;
@@ -8164,10 +9564,13 @@ function updateSimpleDiagram(fresh, stale) {
   svg.querySelector('[data-s-tank="res"]')?.classList.toggle("is-low", hasValue(sensors.reservoirLevel) && Number(sensors.reservoirLevel) < pause);
   svg.querySelector(".s-dg-mixer")?.classList.toggle("on", mixer);
   // Pumps: a word under each, so the state never rests on colour alone.
-  [["transfer", transfer], ["booster", booster]].forEach(([key, on]) => {
-    svg.querySelector(`[data-s-pump="${key}"]`)?.classList.toggle("on", on);
+  [["transfer", transfer, transferStep], ["booster", booster, boosterStep]].forEach(([key, on, step]) => {
+    const starting = !on && step && acNow !== null;
+    const pump = svg.querySelector(`[data-s-pump="${key}"]`);
+    pump?.classList.toggle("on", on);
+    pump?.classList.toggle("starting", starting);
     const state = svg.querySelector(`[data-s-pumpstate="${key}"]`);
-    if (state) state.textContent = !known ? "--" : !fresh ? "unknown" : on ? "ON" : "off";
+    if (state) state.textContent = !known ? "--" : !fresh ? "unknown" : on ? "ON" : starting ? "starting…" : "off";
   });
   const flowing = new Set();
   if (transfer) { flowing.add("resOut"); flowing.add("transferOut"); }
@@ -8202,11 +9605,13 @@ function updateSimpleDiagram(fresh, stale) {
     if (value) value.textContent = off ? "off" : has ? `${Math.round(pct)} %` : "--";
     svg.querySelector(`[data-s-valve="${id}"]`)?.classList.toggle("open", booster && zone.includes(id));
     svg.querySelector(`[data-s-drops="${id}"]`)?.classList.toggle("on", booster && zone.includes(id));
-    words.push(`column ${id} ${off ? "switched off" : has ? `${Math.round(pct)} % moist${pct >= lines.wetPct ? ", too wet" : ""}` : "no reading"}`);
+    setDiagramZoneName(svg.querySelector(`[data-s-colname="${id}"]`), zoneShownName(id));
+    words.push(`${zoneShownName(id)} ${off ? "switched off" : has ? `${Math.round(pct)} % moist${pct >= lines.wetPct ? ", too wet" : ""}` : "no reading"}`);
   });
   const note = !known ? "Waiting for the controller's report."
-    : !fresh ? "The controller isn't reporting, so this is its last report and nothing is shown moving."
-    : booster ? `Water is flowing from the mixing tank to column ${columnList([...zone].filter(ch => "ABC".includes(ch))) || "?"}.`
+    : !fresh ? (esp1Online() ? "The controller is connected, but its full report is late, so this is its last report and nothing is shown moving."
+      : "The controller isn't connected, so this is its last report and nothing is shown moving.")
+    : booster ? `Water is flowing from the mixing tank to ${zoneNamesText(zone) || "a zone"}.`
     : mixer ? "The mixer is stirring the water and nutrients."
     : doseNow ? `${NUTRIENT_WORDS[doseNow]} is being added to the mixing tank.`
     : transfer ? "Water is flowing from the reservoir into the mixing tank."
@@ -8247,6 +9652,8 @@ function initSimpleDiagram() {
  * The readings show by default and can be hidden; that choice is kept here, because renderZonesUI() rebuilds the cards.
  * Editing is untouched. */
 const zoneReadingsHidden = {};
+// Simple mode (25 Nov 2026): which cards have their readings shown with "Show readings" (folded by default there).
+const zoneDetailsOpen = {};
 function zoneHeroHtml(id) {
   return `
       <div class="s-zone-hero" data-tone="none" id="sZoneHero${id}">
@@ -8266,7 +9673,7 @@ function zoneHeroHtml(id) {
             <span class="s-zone-mark s-zone-mark-wet" id="sZoneWet${id}"></span>
             <span class="s-zone-mark s-zone-mark-crop" id="sZoneTarget${id}"></span>
           </div>
-          <p class="s-zone-legend"><span class="s-key s-key-start"></span>Waters below <span id="sZoneStartPct${id}">--</span><span class="s-key s-key-wet"></span>Too wet above <span id="sZoneWetPct${id}">--</span><span class="s-key s-key-crop"></span>Crop <span id="sZoneTargetPct${id}">--</span></p>
+          <p class="s-zone-legend"><span class="s-key s-key-start"></span>Waters below <span id="sZoneStartPct${id}">--</span><span class="s-key s-key-wet"></span>Too wet above <span id="sZoneWetPct${id}">--</span><span class="s-key s-key-crop"></span>Target <span id="sZoneTargetPct${id}">--</span></p>
         </div>
       </div>`;
 }
@@ -8355,6 +9762,20 @@ document.getElementById("dynamic-zones-container")?.addEventListener("click", ev
   zoneReadingsHidden[id] = !zoneReadingsHidden[id];
   syncZoneReadingsFold(id);
 });
+// Simple mode's "Show readings" on a zone card (25 Nov 2026). zoneDetailsOpen sits beside zoneReadingsHidden.
+document.getElementById("dynamic-zones-container")?.addEventListener("click", event => {
+  const button = event.target.closest("button[data-z-details]");
+  if (!button) return;
+  const id = button.dataset.zDetails;
+  zoneDetailsOpen[id] = !zoneDetailsOpen[id];
+  const open = zoneDetailsOpen[id];
+  button.closest(".zone-block")?.classList.toggle("s-details-open", open);
+  button.setAttribute("aria-expanded", String(open));
+  const label = button.querySelector("span");
+  if (label) label.textContent = open ? "Hide readings" : "Show readings";
+  // Opening shows the readings even if Complete mode's own Hide had folded them.
+  if (open && zoneReadingsHidden[id]) { zoneReadingsHidden[id] = false; syncZoneReadingsFold(id); }
+});
 
 // The crop library folds away in Simple mode, and opens by itself while a crop is being added or changed.
 let simpleCropOpen = false;
@@ -8386,8 +9807,15 @@ function syncDoseToggle() {
   const open = simpleDoseOpen;
   form.classList.toggle("s-doses-open", open);
   toggle.setAttribute("aria-expanded", String(open));
-  const text = set.length ? `Nutrients: ${set.map(([k, v]) => `${k} ${v} mL`).join(", ")}` : "Add nutrients (optional): now plain water";
+  // "Add nutrients (optional)" (the owner, 25 Nov 2026; it said ": now plain water" after it). A dose set earlier still
+  // shows here while the boxes are folded away.
+  const text = set.length ? `Nutrients: ${set.map(([k, v]) => `${k} ${v} mL`).join(", ")}` : "Add nutrients (optional)";
   sSet("sDoseToggleText", `${text}${open ? "" : set.length ? " (show)" : ""}`);
+  // Simple mode hides the countdown box (25 Nov 2026) and says what it holds instead.
+  const delay = Number(document.getElementById("forceDelay")?.value);
+  sSet("forceDelayWords", Number.isFinite(delay) && delay > 0
+    ? `It starts after a ${Math.round(delay)}-second countdown, so you can still cancel.`
+    : "It starts straight away (no countdown).");
 }
 document.getElementById("sDoseToggle")?.addEventListener("click", () => {
   simpleDoseOpen = !simpleDoseOpen;
@@ -8401,6 +9829,39 @@ document.querySelectorAll(".s-collapsible > .s-collapse-toggle").forEach(toggle 
   toggle.setAttribute("aria-expanded", String(open));
 }));
 
+/* ---- The app (26 Nov 2026) ------------------------------------------------------------------------------------------
+ * The owner: "can you make an app instead to be downloaded". The Android app (a Trusted Web Activity, built in
+ * "web v.4 pure ultrasonic\Android_App") opens this page as /?source=twa, and an installed web app as ?source=pwa
+ * (manifest.webmanifest). Inside either, the "Get the app" links ([data-get-app]) are hidden for the visit. */
+function isInstalledApp() {
+  let flagged = false;
+  try { flagged = sessionStorage.getItem("inApp") === "1"; } catch (error) { /* storage blocked */ }
+  return flagged || navigator.standalone === true || Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
+}
+
+function initGetApp() {
+  try {
+    const params = new URLSearchParams(location.search);
+    if (["twa", "pwa"].includes(params.get("source"))) {
+      sessionStorage.setItem("inApp", "1");
+      params.delete("source");
+      const rest = params.toString();
+      history.replaceState(history.state, "", `${location.pathname}${rest ? `?${rest}` : ""}${location.hash}`);
+    }
+  } catch (error) { /* storage or history blocked: the links simply stay */ }
+  const inApp = isInstalledApp();
+  document.querySelectorAll("[data-get-app]").forEach(element => { element.hidden = inApp; });
+}
+
+// sw.js shows offline.html when a page can't load at all, and does nothing else. Never under automation
+// (navigator.webdriver), so the Website_Dev browser checks see the page exactly as before.
+function registerOfflinePage() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext || navigator.webdriver || window.FORWARDING_TO_SITE) return;
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(error => console.warn("Could not set up the offline page", error));
+  });
+}
+
 initModeSwitch();
 initSimpleDiagram();
 syncDoseToggle();
@@ -8411,4 +9872,6 @@ updateDashboard();
 renderCommandHistory();
 syncControlAvailability();
 initInfoIcons();
+initGetApp();
+registerOfflinePage();
 initializeFirebase();
