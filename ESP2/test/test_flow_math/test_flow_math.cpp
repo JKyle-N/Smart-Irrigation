@@ -135,16 +135,29 @@ void test_stall_needs_flow_first_and_an_ac_pump(void) {
 }
 
 void test_mixer_overcurrent_waits_for_a_full_ring(void) {
-  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 5.0f, 1, 24));    // one sample: a slice of a half wave
-  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 5.0f, 23, 24));
-  TEST_ASSERT_TRUE(mixerOvercurrent(9.0f, 5.0f, 24, 24));    // a whole mains cycle: believe it
-  TEST_ASSERT_FALSE(mixerOvercurrent(5.0f, 5.0f, 24, 24));   // at the limit is allowed
-  TEST_ASSERT_FALSE(mixerOvercurrent(2.0f, 5.0f, 24, 24));
+  // Well past the start-up blank, so only the ring rule is under test.
+  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 5.0f, 1, 24, 5000UL, 1000UL));    // one sample: not a fair reading
+  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 5.0f, 23, 24, 5000UL, 1000UL));
+  TEST_ASSERT_TRUE(mixerOvercurrent(9.0f, 5.0f, 24, 24, 5000UL, 1000UL));    // a full ring: believe it
+  TEST_ASSERT_FALSE(mixerOvercurrent(5.0f, 5.0f, 24, 24, 5000UL, 1000UL));   // at the limit is allowed
+  TEST_ASSERT_FALSE(mixerOvercurrent(2.0f, 5.0f, 24, 24, 5000UL, 1000UL));
+}
+
+// REGRESSION (daily check D2): the ring filled ~24 ms after mixer-on, inside the DC motor's inrush, so a
+// healthy start could trip SAFE_STOP,MIXER_OC. No verdict until the blank has passed since the relay closed.
+void test_mixer_overcurrent_ignores_the_start_up_inrush(void) {
+  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 2.5f, 24, 24, 24UL, 1000UL));     // ring just full: still inrush
+  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 2.5f, 24, 24, 999UL, 1000UL));
+  TEST_ASSERT_TRUE(mixerOvercurrent(9.0f, 2.5f, 24, 24, 1000UL, 1000UL));    // blank over: a stall is caught
+  TEST_ASSERT_TRUE(mixerOvercurrent(9.0f, 2.5f, 24, 24, 29000UL, 1000UL));   // and for the rest of the mix
+  TEST_ASSERT_FALSE(mixerOvercurrent(2.0f, 2.5f, 24, 24, 29000UL, 1000UL));  // a healthy motor never trips
+  TEST_ASSERT_FALSE(mixerOvercurrent(9.0f, 2.5f, 10, 24, 2000UL, 1000UL));   // both rules must hold
 }
 
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_mixer_overcurrent_waits_for_a_full_ring);
+  RUN_TEST(test_mixer_overcurrent_ignores_the_start_up_inrush);
   RUN_TEST(test_dose_owed_subtracts_what_is_already_in_the_tank);
   RUN_TEST(test_dose_owed_never_goes_negative);
   RUN_TEST(test_dose_journal_counts_a_started_dose_as_delivered);

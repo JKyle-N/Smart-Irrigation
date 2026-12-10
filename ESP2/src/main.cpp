@@ -609,6 +609,11 @@ float       ACS712_ZERO_V       = 1.65f;  // quiescent output at 0 A -- RUNTIME 
 // mixer can draw more than 2.5 A, which would trip MIXER_OC on every healthy mix.              [MEASURE]
 const float MIXER_MIN_CURRENT_A = 0.3f;   // mixer ON but below this = no load
 const float MIXER_OVERCURRENT_A = 2.5f;
+// Start-up blank: no MIXER_OC verdict until this long after the mixer relay closes, so the DC motor's inrush
+// and the relay transient can't trip a healthy start (daily check D2; web v.3 fix ported 2026-12-10). The RMS
+// ring keeps sampling meanwhile. A real stall still draws stall current after it and is caught then. A work
+// order's MIX shorter than this (MIX,1..999) gets no overcurrent check at all -- nothing sends one. [MEASURE]
+const unsigned long MIXER_OC_BLANK_MS = 1000;
 
 /* ---- pH / EC analog calibration (linear: value = M*adc + B) [MEASURE] ----- *
  * RUNTIME (not const): set by ESP1 Calibration Mode (SET_CAL PH/EC), refreshed at startup
@@ -1044,7 +1049,7 @@ void safetyMonitor();
 float readMixerCurrent();
 int  adcAvg(uint8_t pin);
 void  resetMixerCurrentRing();
-bool  mixerCurrentOver(float rmsA);
+bool  mixerCurrentOver(float rmsA, unsigned long sinceOnMs);
 void heartbeat();
 void idleResetTick();
 void testSafety();
@@ -3696,7 +3701,8 @@ void runSequence() {
         pcfOn(OUT_MIXER); mixRunning = true; stepStart = millis(); resetMixerCurrentRing();
       }
       float mi = readMixerCurrent();
-      if (mixerCurrentOver(mi)) {       // New-F4 (audit): same enrichment as PWR_FAIL -- include the reading
+      // stepStart = mixer-on here (reset above when the relay closed): the blank counts from the motor starting.
+      if (mixerCurrentOver(mi, millis() - stepStart)) {   // New-F4 (audit): same enrichment as PWR_FAIL -- include the reading
         pcfOff(OUT_MIXER);
         mixerOffMs = nzMs(millis());
         char b[32]; snprintf(b, sizeof(b), "MIXER_OC|i=%.2f", mi);
@@ -3919,7 +3925,8 @@ void safetyMonitor() {
 }
 
 // (2026-11-15: the mixer is 12 V DC after all. The RMS ring below still reads a DC current correctly -- the
-// RMS of a steady value is that value -- and also smooths PWM/brush ripple, so it stays.)
+// RMS of a steady value is that value -- and also smooths PWM/brush ripple, so it stays. A full ring is ~24 ms,
+// far shorter than a DC motor's inrush: MIXER_OC also waits MIXER_OC_BLANK_MS after mixer-on, 2026-12-10.)
 // Audit fix (2026-09-08): the mixer is an AC (mains-frequency) load, so a single instantaneous
 // analogRead() sample is essentially a random point on a sine wave -- it can read near zero on a
 // perfectly healthy, loaded mixer purely because that one sample landed near a zero-crossing,
@@ -3937,7 +3944,9 @@ static int   mixerIRingIdx = 0, mixerIRingCount = 0;
 static unsigned long mixerILastUs = 0;
 
 void resetMixerCurrentRing() { mixerIRingIdx = 0; mixerIRingCount = 0; }
-bool mixerCurrentOver(float rmsA) { return mixerOvercurrent(rmsA, MIXER_OVERCURRENT_A, mixerIRingCount, MIXER_I_RING_N); }
+bool mixerCurrentOver(float rmsA, unsigned long sinceOnMs) {
+  return mixerOvercurrent(rmsA, MIXER_OVERCURRENT_A, mixerIRingCount, MIXER_I_RING_N, sinceOnMs, MIXER_OC_BLANK_MS);
+}
 
 float readMixerCurrent() {
   if (mixerIRingCount == 0 || micros() - mixerILastUs >= MIXER_I_SAMPLE_US) {

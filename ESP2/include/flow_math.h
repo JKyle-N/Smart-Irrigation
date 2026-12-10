@@ -70,10 +70,16 @@ static inline float doseJournalTrim(float journalMl, float targetMl, float measu
   return v > 0.0f ? v : 0.0f;
 }
 
-/* Mixer overcurrent is judged only once the RMS ring is full. A part-filled ring holds a slice of one mains
- * half wave, whose RMS can sit near the peak and trip a healthy motor. A full ring spans a whole cycle. */
-static inline bool mixerOvercurrent(float rmsA, float limitA, int samples, int ringSize) {
-  return samples >= ringSize && rmsA > limitA;
+/* Mixer overcurrent is judged only once the RMS ring is full AND the start-up blank has passed.
+ * - A part-filled ring holds only a few samples, whose RMS is not yet a fair reading.
+ * - The ring fills ~24 ms after the mixer relay closes: inside the 12 V DC motor's inrush and the relay's
+ *   switching transient on the ACS712 line, so without a blank a healthy start could read as MIXER_OC and
+ *   SAFE_STOP the run (daily check D2, 2026-12-02; the web v.3 fix of 2026-11-19, ported 2026-12-10).
+ *   A real stall still draws stall current after the blank and is caught then.
+ * sinceOnMs counts from the mixer relay closing, not from the step starting. */
+static inline bool mixerOvercurrent(float rmsA, float limitA, int samples, int ringSize,
+                                    unsigned long sinceOnMs, unsigned long blankMs) {
+  return sinceOnMs >= blankMs && samples >= ringSize && rmsA > limitA;
 }
 
 #endif // FLOW_MATH_H
