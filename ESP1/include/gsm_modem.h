@@ -48,6 +48,16 @@ static const uint8_t       GSM_GIVEUP_RESET      = 2;        // consecutive aban
 static const unsigned long GSM_RESET_MIN_GAP_MS  = 3600000UL;// at most one soft reset per hour
 static const unsigned long GSM_RESET_BOOT_MS     = 10000;    // leave the modem alone after AT+CFUN=1,1
 static const unsigned long GSM_USSD_TIMEOUT_MS   = 30000;
+// 4 Dec 2026 (alerts arriving 3 times): an ALERT whose outcome is unknown ("Network timeout" after the submit, or no
+// answer at all) is no longer re-sent 30 s later. It is re-sent ONCE, this much later, marked as a possible copy --
+// unless proof that the first one went out arrives in the meantime (a late +CMGS, or a delivery report).
+static const unsigned long GSM_REPEAT_DELAY_MS   = 300000UL; // 5 min
+static const uint8_t       GSM_REPEAT_SLOTS      = 4;        // 2 recipients x 2 alerts in flight
+static const char          GSM_REPEAT_PREFIX[]   = "REPEAT, may be a copy:\n";
+static const unsigned long GSM_LATE_RESULT_MS    = 30000;    // after an unanswered send its answer may still come
+static const uint8_t       GSM_MR_RING           = 16;       // message references of recent confirmed sends
+static const uint8_t       GSM_CNMI_OPTS         = 5;        // AT+CNMI forms tried in setup (setupStepSend)
+static const uint8_t       GSM_CNMI_DR_OPTS      = 3;        // ... of which the first 3 ask for delivery reports
 
 static const size_t GSM_MSG_MAX    = 170;    // one queued segment (160 septets + spare, NUL)
 static const size_t GSM_NUM_MAX    = 24;
@@ -152,6 +162,14 @@ static inline int gsmHeaderBodyLen(const char *line) {
   return atoi(c);
 }
 
+// Does s contain word, ignoring case (ASCII)? strcasestr is not on every toolchain this header is built with.
+static inline bool gsmContainsNoCase(const char *s, const char *word) {
+  size_t n = strlen(word);
+  if (!n) return true;
+  for (; *s; s++) if (strncasecmp(s, word, n) == 0) return true;
+  return false;
+}
+
 // "+CREG: 0,1" / "+CEREG: 0,1" -> 1. -1 if there is no <n>,<stat> pair.
 static inline int gsmRegStat(const char *line) {
   const char *c = strchr(line, ',');
@@ -180,7 +198,13 @@ public:
   uint32_t baud() const { return GSM_BAUDS[baudIdx]; }
 
   // Queue one segment for one recipient. A full queue drops the oldest and keeps the newest alert.
-  void enqueue(const char *msg, const char *to, uint8_t retries) {
+  // resendUnsure (3 Dec 2026): what to do when the modem already has the whole text and the outcome is not known --
+  // "+CMS ERROR: Network timeout" (332) after the submit, or no answer in GSM_RESULT_TIMEOUT_MS (TX_UNKNOWN). The
+  // network has often delivered it anyway: the 17-18 Nov rig logs show every DAILY REPORT page submitted 2-3 times,
+  // each after "Network timeout", none confirmed -- and the owner got them all. true = retry as before (alerts: a
+  // duplicate beats a missed alert); false = log TX_UNSURE and count it sent (reports, replies). A clear failure
+  // (no '>' prompt, text mode refused, any other +CMS/+CME error) is retried either way.
+  void enqueue(const char *msg, const char *to, uint8_t retries, bool resendUnsure = true) {
     if (qCount >= GSM_QUEUE_SIZE) {
       qHead = (qHead + 1) % GSM_QUEUE_SIZE;
       qCount--;
@@ -196,6 +220,7 @@ public:
     strncpy(it.to, to, GSM_NUM_MAX - 1);
     it.to[GSM_NUM_MAX - 1] = 0;
     it.retries = retries;
+    it.resendUnsure = resendUnsure;
     qTail = (qTail + 1) % GSM_QUEUE_SIZE;
     qCount++;
   }
@@ -259,12 +284,20 @@ public:
   unsigned long lastHealthMs() const { return healthOkAt; }
   uint16_t txOk()        const { return nTxOk; }
   uint16_t txGaveUp()    const { return nGaveUp; }
+  uint16_t txUnsure()    const { return nUnsure; }     // submitted, outcome unknown, not re-sent (TX_UNSURE)
   uint16_t delivered()   const { return nDelivered; }
   uint16_t undelivered() const { return nUndelivered; }
   uint16_t resets()      const { return nResets; }
+  uint16_t repeatsSent()      const { return nRepeatsSent; }
+  uint16_t repeatsCancelled() const { return nRepeatsCancelled; }   // proof came that the first copy went out
+  uint8_t  repeatsPending() const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < GSM_REPEAT_SLOTS; i++) if (rep[i].used) n++;
+    return n;
+  }
 
 private:
-  struct Item { char msg[GSM_MSG_MAX]; char to[GSM_NUM_MAX]; uint8_t retries; };
+  struct Item { char msg[GSM_MSG_MAX]; char to[GSM_NUM_MAX]; uint8_t retries; bool resendUnsure; };
   enum Result { CMD_NONE, CMD_OK, CMD_ERR };
   enum CmdOwner { C_PROBE, C_SETUP, C_HEALTH, C_CMGR, C_CMGD, C_USSD, C_USSD_CANCEL, C_RESET, C_TX };
   enum TxState { T_IDLE, T_CMGF, T_PROMPT, T_RESULT };
@@ -322,6 +355,8 @@ private:
   unsigned long retryAt = 0;
   TxState tx = T_IDLE;
   TxOutcome txOutcome = TX_NONE;
+  bool txErrUnsure = false;      // the rejection after the submit was a network timeout: the text may have gone out
+  uint16_t nUnsure = 0;
   bool txPrompt = false, txOkLine = false;
   unsigned long txAt = 0, txAcceptedAt = 0;
   uint8_t giveUps = 0;
@@ -338,6 +373,17 @@ private:
   int ussdM = 0;
 
   uint16_t nTxOk = 0, nGaveUp = 0, nDelivered = 0, nUndelivered = 0, nResets = 0;
+
+  // Deferred, marked repeats of alerts with an unknown outcome (4 Dec 2026)
+  struct Repeat { Item it; unsigned long due; uint8_t seq; bool used; };
+  Repeat rep[GSM_REPEAT_SLOTS] = {};
+  uint8_t repSeq = 0;
+  int lateSlot = -1;                 // the repeat a late answer to the last unanswered send would cancel
+  bool lateWindow = false;           // an unanswered send's answer may still arrive: hold the next send
+  unsigned long lateUntil = 0;
+  int mrRing[GSM_MR_RING] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+  uint8_t mrPos = 0;
+  uint16_t nRepeatsSent = 0, nRepeatsCancelled = 0;
 
   /* ---- Output helpers ---- */
   void writeStr(const char *s) { cb.write(s, strlen(s)); }
@@ -407,7 +453,10 @@ private:
 
   /* ---- Setup sequence ---- */
   void setupStepSend(unsigned long now) {
-    static const char *const CNMI_OPTS[] = { "AT+CNMI=2,2,0,1,0", "AT+CNMI=2,2,0,0,0", "AT+CNMI=2,1,0,0,0" };
+    // The first GSM_CNMI_DR_OPTS ask for delivery reports (ds=1). The rig's modem refused the first one on 17-18 Nov
+    // (DR=OFF), so two other forms of it are tried before giving reports up (4 Dec 2026).
+    static const char *const CNMI_OPTS[] = { "AT+CNMI=2,2,0,1,0", "AT+CNMI=2,1,0,1,0", "AT+CNMI=1,2,0,1,0",
+                                             "AT+CNMI=2,2,0,0,0", "AT+CNMI=2,1,0,0,0" };
     const char *c = "AT";
     switch (setupStep) {
       case S_ECHO:  c = "ATE0"; break;
@@ -440,14 +489,15 @@ private:
   void setupDone(Result r, unsigned long now) {
     if (r == CMD_OK) {
       if (setupStep == S_CNMI) {
-        drOn = (cnmiOpt == 0);
+        drOn = (cnmiOpt < GSM_CNMI_DR_OPTS);
         logi("CNMI_OPT|%ld", cnmiOpt);
       }
       setupStepNext(now);
       return;
     }
     if (setupStep == S_CNMI) {                       // walk the fallbacks, one try each
-      if (++cnmiOpt < 3) { nextAt = now; return; }
+      logi("CNMI_REFUSED|%ld", cnmiOpt);             // which forms this modem turns down: for the rig's checks
+      if (++cnmiOpt < GSM_CNMI_OPTS) { nextAt = now; return; }
       setupRoundFailed(now);
       return;
     }
@@ -573,8 +623,17 @@ private:
   bool trySend(unsigned long now, bool quiet) {
     if (quiet) return false;                         // no transmit burst during a battery switch
     if (!registered() && now - lastRegAt < GSM_UNREG_HOLD_MS) return false;   // hold, don't burn the retries
+    if (lateWindow) {
+      // An unanswered send's +CMGS / +CMS ERROR can still arrive. Sending now would pin that late answer on the
+      // next text (a late "Network timeout" made a good text count as failed; a late +CMGS, a failed one as sent).
+      if ((long)(now - lateUntil) < 0) return false;
+      lateWindow = false;
+      lateSlot = -1;
+    }
     if (hasCur) {
       if ((long)(now - retryAt) < 0) return false;   // backoff: later messages keep their order behind it
+    } else if (takeDueRepeat(now)) {
+      // cur is the marked repeat; it goes ahead of the queue (it is an alert, and already late)
     } else {
       if (qCount == 0) return false;
       cur = q[qHead];
@@ -589,6 +648,7 @@ private:
     }
     curAttempt++;
     txOutcome = TX_NONE;
+    txErrUnsure = false;
     txPrompt = false;
     txOkLine = false;
     sendCmd("AT+CMGF=1", C_TX, GSM_CMGF_TIMEOUT_MS, now);
@@ -631,15 +691,17 @@ private:
           txFailed(now);
         }
         break;
-      case T_RESULT:
+      case T_RESULT:                                 // the modem has the whole text from here on
         if (txOutcome == TX_REJECTED) {
-          txFailed(now);
+          txFailed(now, txErrUnsure);
         } else if (txOutcome == TX_ACCEPTED) {
           if (txOkLine || now - txAcceptedAt >= GSM_RESULT_OK_GRACE_MS) txSucceeded();
         } else if (now - txAt >= GSM_RESULT_TIMEOUT_MS) {
           abortSend();
           cb.log("TX_UNKNOWN");
-          txFailed(now);
+          lateWindow = true;                         // its answer may still come: see trySend
+          lateUntil = now + GSM_LATE_RESULT_MS;
+          txFailed(now, true);
         }
         break;
     }
@@ -657,8 +719,26 @@ private:
     nTxOk++;
   }
 
-  void txFailed(unsigned long now) {
+  void txFailed(unsigned long now, bool unsure = false) {
     tx = T_IDLE;
+    if (unsure) {
+      // May well have been delivered: no immediate re-send (that is what sent each daily-report page 2-3 times, and
+      // each alert 2-3 times). Not a give-up either -- a give-up counts toward the modem reset, and this is not proof
+      // the modem is stuck. An alert gets ONE marked repeat later (scheduleRepeat); with no free slot it falls back
+      // to the plain retry below, so an alert is never dropped for want of room.
+      char head[32];
+      strncpy(head, cur.msg, sizeof(head) - 1);
+      head[sizeof(head) - 1] = 0;
+      int slot = cur.resendUnsure ? scheduleRepeat(now) : -1;
+      if (!cur.resendUnsure || slot >= 0) {
+        logf("TX_UNSURE|%s", head);
+        if (slot >= 0) logi("TX_REPEAT_IN|%lds", (long)(GSM_REPEAT_DELAY_MS / 1000));
+        lateSlot = lateWindow ? slot : -1;
+        hasCur = false;
+        nUnsure++;
+        return;
+      }
+    }
     if (cur.retries > 0) {
       cur.retries--;
       retryAt = now + GSM_RETRY_BACKOFF_MS * curAttempt;
@@ -672,6 +752,77 @@ private:
     hasCur = false;
     nGaveUp++;
     if (giveUps < 255) giveUps++;
+  }
+
+  /* ---- Marked repeats (4 Dec 2026) ---- */
+  // Park a marked copy of cur for GSM_REPEAT_DELAY_MS. Returns its slot, or -1 when all slots are taken.
+  int scheduleRepeat(unsigned long now) {
+    int s = -1;
+    for (uint8_t i = 0; i < GSM_REPEAT_SLOTS; i++) if (!rep[i].used) { s = i; break; }
+    if (s < 0) return -1;
+    Repeat &r = rep[s];
+    // The mark goes in front; the text is cut to keep the whole SMS within 160 septets (one SMS, as the original).
+    size_t n = 0;
+    int septets = gsmSeptets(GSM_REPEAT_PREFIX);
+    for (; GSM_REPEAT_PREFIX[n]; n++) r.it.msg[n] = GSM_REPEAT_PREFIX[n];
+    for (const char *p = cur.msg; *p && n < GSM_MSG_MAX - 1; p++) {
+      int w = gsmIsExtended(*p) ? 2 : 1;
+      if (septets + w > 160) break;
+      septets += w;
+      r.it.msg[n++] = *p;
+    }
+    r.it.msg[n] = 0;
+    memcpy(r.it.to, cur.to, sizeof(r.it.to));
+    r.it.retries = GSM_SEND_RETRIES;                 // a clear refusal of the repeat is still retried
+    r.it.resendUnsure = false;                       // ... but a repeat is never repeated
+    r.due = now + GSM_REPEAT_DELAY_MS;
+    r.seq = ++repSeq;
+    r.used = true;
+    return s;
+  }
+
+  bool takeDueRepeat(unsigned long now) {
+    int best = -1;
+    for (uint8_t i = 0; i < GSM_REPEAT_SLOTS; i++) {
+      if (!rep[i].used || (long)(now - rep[i].due) < 0) continue;
+      if (best < 0 || (uint8_t)(rep[i].seq - rep[best].seq) > 127) best = i;   // oldest first
+    }
+    if (best < 0) return false;
+    cur = rep[best].it;
+    rep[best].used = false;
+    if (lateSlot == best) lateSlot = -1;
+    nRepeatsSent++;
+    char head[32];
+    strncpy(head, cur.msg + strlen(GSM_REPEAT_PREFIX), sizeof(head) - 1);
+    head[sizeof(head) - 1] = 0;
+    logf("TX_REPEAT|%s", head);
+    return true;
+  }
+
+  void cancelRepeat(int slot, const char *why) {
+    if (slot < 0 || slot >= GSM_REPEAT_SLOTS || !rep[slot].used) return;
+    rep[slot].used = false;
+    if (lateSlot == slot) lateSlot = -1;
+    nRepeatsCancelled++;
+    logf("TX_REPEAT_CANCELLED|%s", why);
+  }
+
+  int oldestRepeat() const {
+    int best = -1;
+    for (uint8_t i = 0; i < GSM_REPEAT_SLOTS; i++) {
+      if (!rep[i].used) continue;
+      if (best < 0 || (uint8_t)(rep[i].seq - rep[best].seq) > 127) best = i;
+    }
+    return best;
+  }
+
+  void rememberMr(long mr) {
+    mrRing[mrPos] = (int)mr;
+    mrPos = (mrPos + 1) % GSM_MR_RING;
+  }
+  bool knownMr(long mr) const {
+    for (uint8_t i = 0; i < GSM_MR_RING; i++) if (mrRing[i] == (int)mr) return true;
+    return false;
   }
 
   /* ---- Inbound ---- */
@@ -737,6 +888,18 @@ private:
     if (st < 32) {                                   // 3GPP 23.040: 0-31 completed
       nDelivered++;
       snprintf(buf, sizeof(buf), "TX_DELIVERED|%ld", mr);
+      // A report for a reference no confirmed send of ours carries belongs to a text whose +CMGS never came -- the
+      // unsure one. It reached the phone, so the oldest parked repeat is not needed (4 Dec 2026).
+      if (!knownMr(mr)) {
+        int s = oldestRepeat();
+        if (s >= 0) {
+          cb.log(buf);
+          char why[40];
+          snprintf(why, sizeof(why), "delivered mr=%ld", mr);
+          cancelRepeat(s, why);
+          return;
+        }
+      }
     } else if (st < 64) {                            // 32-63: the SMSC is still trying
       snprintf(buf, sizeof(buf), "TX_PENDING|%ld|st=%d", mr, st);
     } else {                                         // 64+: permanent; a re-send would fail the same way
@@ -797,14 +960,36 @@ private:
   }
 
   void handleAccepted(char *s) {
-    if (tx != T_RESULT) return;
+    long mr = atol(trim(s + 6));
+    if (tx != T_RESULT) {
+      // A late answer to a send we stopped waiting for (TX_UNKNOWN): it did go out, so its repeat is not needed.
+      if (lateWindow) {
+        logf("TX_LATE_OK|%s", trim(s + 6));
+        rememberMr(mr);
+        cancelRepeat(lateSlot, "late +CMGS");
+        lateWindow = false;
+        lateSlot = -1;
+      }
+      return;
+    }
     logf("TX_OK|%s", trim(s + 6));
+    rememberMr(mr);
     txOutcome = TX_ACCEPTED;
     txAcceptedAt = nowMs;
   }
 
   void handleBoot(const char *s) {
     logf("MODEM_BOOT|%s", s);
+    // 4 Dec 2026: a send in progress when the modem restarts used to sit out its full timeout (up to 45 s) and hold
+    // the setup back meanwhile -- incoming SMS go unread until CNMI is set again. End it now: confirmed = sent;
+    // submitted with no answer = unsure (it may have left before the restart); not yet submitted = a clear failure.
+    if (tx != T_IDLE) {
+      bool submitted = (tx == T_RESULT);
+      bool accepted = submitted && txOutcome == TX_ACCEPTED;
+      cmdPending = false;
+      if (accepted) txSucceeded();
+      else { cb.log("TX|MODEM_RESTARTED"); txFailed(nowMs, submitted); }
+    }
     if (state == M_DETECT) return;                   // detect goes on to setup anyway
     setupRounds = 0;
     setupWanted = true;
@@ -816,9 +1001,24 @@ private:
   }
 
   void handleError(const char *code) {
+    // 4 Dec 2026 (alerts arriving 3 times): the rig logs of 17 Nov show "+CMGS: 190" (the network took the text and
+    // numbered it) followed at once by "+CMS ERROR: unknown error". That error used to overwrite the success, so a
+    // text already sent was re-sent -- twice, for an alert. Once +CMGS is in, the text is out: log the stray error
+    // and finish as sent.
+    if (tx == T_RESULT && txOutcome == TX_ACCEPTED) {
+      logf("TX_ERR_AFTER_OK|%s", code);
+      txOkLine = true;
+      return;
+    }
     if (tx == T_PROMPT || tx == T_RESULT) {
       logf("TX_ERR|%s", code);
       txOutcome = TX_REJECTED;
+      // After the submit, a network timeout (verbose "Network timeout", numeric 332) leaves it unknown whether the
+      // text went out; any other error is a clear refusal.
+      txErrUnsure = (tx == T_RESULT) && (!strcmp(code, "332") || gsmContainsNoCase(code, "timeout"));
+    } else if (lateWindow && tx == T_IDLE && !cmdPending) {
+      logf("TX_LATE_ERR|%s", code);                  // the unanswered send's answer, late: nothing else to pin it on
+      lateWindow = false;
     } else if (cmdPending) {
       cmdResult = CMD_ERR;
     }

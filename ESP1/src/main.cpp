@@ -386,6 +386,15 @@ static void tankVolSyncGeom() {
   calResVol.dBottomCm = tankDiamAtCm(calResEmptyCm); calResVol.dTopCm = tankDiamAtCm(calResFullCm);
   calMixVol.insHCm = mixerHAboveEmpty(calMixEmptyCm);
 }
+// Litres IN THE TANK, for people (website, LCD), 3 Dec 2026 -- the owner: "The website shows wrong reading of tank in
+// liters". tvLiters() counts from the 0 % mark, ~4.6 cm above the floor, so with no calibration points ~4.4 L were
+// never shown (18 Nov: the mixing tank at ~6 cm of water read 1.34 L). ESP2's LEVEL lines and every control decision
+// keep tvLiters() as it is; only what is SHOWN adds the water under the mark (tvInTankL: nothing with points).
+static float tankInTankL(bool mix, float liters) {
+  const TankVolCal &c = mix ? calMixVol : calResVol;
+  float markH = TANK_SENSOR_H_CM - c.emptyCm;           // the 0 % mark's height above the floor
+  return tvInTankL(c, liters, tvBelowMarkL(c, markH, TANK_D_FLOOR_CM, mix ? MIXER_H_CM : 0.0f));
+}
 // Litres the mixing tank holds at ESP2's overflow stop: the most a fill may plan to put in it (MIXCAP).
 static float mixCapLiters() {
   float v = tvLitersAtPct(calMixVol, MIX_HIGH_PCT);
@@ -1387,7 +1396,7 @@ QueueHandle_t fbStatusQueue  = NULL;                // core1 -> core0: results t
  * At most OTA_VER_MAX-1 (31) characters, so it is NOT the long name in the report's system.firmware: that one is
  * descriptive and stays as it is. BUMP FW_VERSION FOR EVERY IMAGE YOU PUBLISH; Website_Dev/ota-publish.js reads it out
  * of firmware.bin (the FWID: marker below) so the manifest can never disagree with the image it describes. */
-#define FW_VERSION "web v.4 (2026-12-03c)"
+#define FW_VERSION "web v.4 (2026-12-04a)"
 static const char FW_ID[] = "FWID:" FW_VERSION;     // the publisher's marker; FW_ID + 5 is the version itself
 struct OtaRequest { char id[48]; char want[OTA_VER_MAX]; };   // core 1 -> core 0: FW_UPDATE passed the rig's gate
 struct OtaLogLine { char text[96]; };                          // core 0 -> core 1: an SD log line (logEvent is core 1)
@@ -2713,7 +2722,7 @@ static String smsDate(long stamp);
 static String smsCol(int c);
 static String smsCut(const String &s, int maxSeptets);
 static String smsFaultText(char tier, const char *code, const String &detail);
-void smsEnqueueSplit(const String &msg, const String &to, uint8_t retries);
+void smsEnqueueSplit(const String &msg, const String &to, uint8_t retries, bool resendUnsure = true);
 void sendDailyReport();
 void startSummaryJob(SumMode mode, long targetStamp);
 static long resolveSummaryDay(const String &arg);
@@ -7312,12 +7321,34 @@ static String smsHoldMenu(int colIdx, bool steerRelease) {
 }
 
 // Send to the sender when one is set (a reply), else the owner; alerts also to the second number.
+// 3 Dec 2026 (daily report arriving 2-3 times over): a text the modem already took whose outcome is unknown ("Network
+// timeout" / no answer) is re-sent only when it is an alert (alsoAlertNumber). Reports, replies and notices are
+// counted sent (TX_UNSURE in the log): the rig's logs show the network delivered those anyway.
+// Same phone? The last 9 digits, so "+639171234567" and "09171234567" match (as senderIsOwner does).
+static bool smsSameNumber(const String &a, const String &b) {
+  String da = "", db = "";
+  for (int i = a.length() - 1; i >= 0 && da.length() < 9; i--) if (isDigit(a[i])) da = String(a[i]) + da;
+  for (int i = b.length() - 1; i >= 0 && db.length() < 9; i--) if (isDigit(b[i])) db = String(b[i]) + db;
+  return da.length() >= 9 && da == db;
+}
+
 static void smsDispatch(const String &msg, uint8_t retries, bool alsoAlertNumber) {
   if (smsMute) return;                                 // suppress replies for portal-replayed config commands
+  if (alsoAlertNumber) {
+    // An ALERT goes to the owner and the 2nd alert number every time (4 Dec 2026). It used to go to the command's
+    // sender alone while an SMS command was being handled (replyTarget set), so an alert raised by, say, a STOP
+    // texted by the owner never reached the 2nd number. And a 2nd number that is the owner's own number (another
+    // format) no longer doubles every alert. Never to another sender: only the owner may command the rig, so anyone
+    // else who texted it would just be a stranger receiving the rig's alerts.
+    if (PHONE_NUMBER.length()) smsEnqueueSplit(msg, PHONE_NUMBER, retries, true);
+    if (ALERT_NUMBER2.length() && !smsSameNumber(ALERT_NUMBER2, PHONE_NUMBER))
+      smsEnqueueSplit(msg, ALERT_NUMBER2, retries, true);
+    return;
+  }
   if (replyTarget.length() || PHONE_NUMBER.length())    // no owner number yet: nowhere to send it
-    smsEnqueueSplit(msg, replyTarget.length() ? replyTarget : PHONE_NUMBER, retries);
+    smsEnqueueSplit(msg, replyTarget.length() ? replyTarget : PHONE_NUMBER, retries, alsoAlertNumber);
   if (alsoAlertNumber && !replyTarget.length() && ALERT_NUMBER2.length())
-    smsEnqueueSplit(msg, ALERT_NUMBER2, retries);
+    smsEnqueueSplit(msg, ALERT_NUMBER2, retries, alsoAlertNumber);
 }
 
 // Enqueue only -- non-blocking. The AT exchange is driven by gsmTxTick() so alert
@@ -7390,10 +7421,10 @@ static const char *smsStateWords(SystemState s, bool lockedOut) {
 
 // Safety net: one SMS holds 160 septets. A text that still runs over (a long carrier USSD answer) goes
 // out as "(i/N)" parts, so it arrives whole instead of cut off or refused by the modem.
-void smsEnqueueSplit(const String &msg, const String &to, uint8_t retries) {
+void smsEnqueueSplit(const String &msg, const String &to, uint8_t retries, bool resendUnsure) {
   const char *s = msg.c_str();
   int len = msg.length();
-  if (gsmSeptets(s) <= 160) { gsm.enqueue(s, to.c_str(), retries); return; }
+  if (gsmSeptets(s) <= 160) { gsm.enqueue(s, to.c_str(), retries, resendUnsure); return; }
   const int SEG = 153;                                  // leaves room for a "(10/12)" prefix
   int total = 0;
   for (int pos = 0; pos < len; total++) pos = gsmSplitEnd(s, pos, len, SEG);
@@ -7401,7 +7432,7 @@ void smsEnqueueSplit(const String &msg, const String &to, uint8_t retries) {
   for (int i = 1; i <= total; i++) {
     int end = gsmSplitEnd(s, pos, len, SEG);
     String part = "(" + String(i) + "/" + String(total) + ")" + msg.substring(pos, end);
-    gsm.enqueue(part.c_str(), to.c_str(), retries);
+    gsm.enqueue(part.c_str(), to.c_str(), retries, resendUnsure);
     pos = end;
   }
 }
@@ -9352,8 +9383,9 @@ void telemetryCollect() {
   strlcpy(telem.deviceTime, deviceTime.c_str(), sizeof(telem.deviceTime));
   telem.temp = sensor.temp; telem.hum = sensor.hum; telem.lux = sensor.lux;
   telem.resLevel = sensor.resLevel; telem.mixLevel = sensor.mixLevel; telem.flow = sensor.flow;
-  telem.resL = (sensor.msTank && sensor.resOk) ? sensor.resL : -1.0f;
-  telem.mixL = (sensor.msTank && sensor.mixOk) ? sensor.mixL : -1.0f;
+  // Shown on the website: litres in the tank (tankInTankL), not the metering basis ESP2 uses.
+  telem.resL = (sensor.msTank && sensor.resOk) ? tankInTankL(false, sensor.resL) : -1.0f;
+  telem.mixL = (sensor.msTank && sensor.mixOk) ? tankInTankL(true, sensor.mixL) : -1.0f;
   for (int c = 0; c < NUM_COLUMNS; c++) {
     telem.soil[c] = sensor.soil[c];
     telem.npkValid[c] = sensor.npkValid[c];
@@ -10076,7 +10108,7 @@ static bool firebaseUploadLiveOnce() {
 
   JsonObject system = doc.createNestedObject("system");
   system["state"] = stateLabel(t.state, t.actDisabled);
-  system["firmware"] = "web v.4 (2026-12-03c Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe)";   // the dashboard names the firmware it is talking to
+  system["firmware"] = "web v.4 (2026-12-04a Plan B + link fix 2 + live, fixes 3, AC on, OTA ready + ESP2 always on, bank off at idle, EN-reset only + Nano reset + water learn + calib backup + res probe + SMS once + tank litres + SMS no dupes)";   // the dashboard names the firmware it is talking to
   system["fwVersion"] = FW_ID + 5;                 // CLOUD OTA (3 Dec 2026): what an FW_UPDATE is matched against
   // 18 Nov 2026 (website parity): this boot's reset reason, starts today, seconds since this start, and the two
   // watering thresholds, which the website could only ask for before.
@@ -14792,11 +14824,11 @@ void lcdRenderDiag() {
       // The last character: ' ' = usable; else the Nano's reason (E no echo, R out of range, F few pings, S echo
       // stuck, X no pings) or '!' (ESP1 refused it: too scattered, outside the tank, no geometry).
       snprintf(l, 21, "R%5s %5sL s%-3s%c", String(sensor.rawResCm, 1).c_str(),
-               sensor.resL >= 0 ? String(sensor.resL, 1).c_str() : "--",
+               sensor.resL >= 0 ? String(tankInTankL(false, sensor.resL), 1).c_str() : "--",   // in the tank
                sensor.resSpreadCm >= 0 ? String(sensor.resSpreadCm, 1).c_str() : "-", diagUsChar(sensor.resOk, sensor.resSt));
       lcd.setCursor(0, 1); lcd.print(l);
       snprintf(l, 21, "M%5s %5sL s%-3s%c", String(sensor.rawMixCm, 1).c_str(),
-               sensor.mixL >= 0 ? String(sensor.mixL, 1).c_str() : "--",
+               sensor.mixL >= 0 ? String(tankInTankL(true, sensor.mixL), 1).c_str() : "--",
                sensor.mixSpreadCm >= 0 ? String(sensor.mixSpreadCm, 1).c_str() : "-", diagUsChar(sensor.mixOk, sensor.mixSt));
       lcd.setCursor(0, 2); lcd.print(l);
       // Flow (raw L/min), the TANK link (% of the Nano's frames that arrived lately), freshness.
@@ -16461,6 +16493,9 @@ static bool webWorthy(const char *type, const String &d) {
     return false;
   }
   if (!strcmp(type, "GSM"))  return d.startsWith("RX|") || d.startsWith("TX_ERR|") || d.startsWith("TX|GAVE_UP") ||
+                                    d.startsWith("TX_UNSURE|") ||
+                                    d.startsWith("TX_REPEAT") ||        // TX_REPEAT_IN / TX_REPEAT| / _CANCELLED| (4 Dec)
+                                    d.startsWith("TX|MODEM_RESTARTED") ||
                                     d.startsWith("TX_UNDELIVERED|") || d.startsWith("MODEM_SILENT") ||
                                     d.startsWith("MODEM_ABSENT") || d.startsWith("MODEM_RESET");
   if (!strcmp(type, "RESP")) return d.startsWith("TIMEOUT|");

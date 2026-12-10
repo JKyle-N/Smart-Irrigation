@@ -193,4 +193,33 @@ static inline bool tvAddPoint(TankVolCal &c, float h, float L) {
 
 static inline void tvClearPoints(TankVolCal &c) { c.n = 0; }
 
+/* ---- Litres IN THE TANK, for showing (3 Dec 2026) --------------------------------------------------------------
+ * The owner: "The website shows wrong reading of tank in liters". tvLiters() counts from the 0 % mark (the EMPTY
+ * distance), which on this rig sits ~4.6 cm above the floor: with no calibration points the cone starts at 0 L
+ * there, so the ~4.3-4.4 L under the mark were never shown. Field log 18 Nov: the mixing tank at 41.1 cm (about 6 cm
+ * of water) showed 1.34 L. ESP2 meters on DIFFERENCES of tvLiters() (and the overflow stop / drain floor sit on its
+ * basis), so that basis is left alone; only what people read adds the water under the mark.
+ * Calibration points are already litres in the tank (the operator measured them, water under the mark included),
+ * so with points nothing is added. */
+// Water between the floor and the 0 % mark: a frustum from dFloorCm (at the floor) to c.dBottomCm (at the mark),
+// markHCm tall, less an insert c.insDiamCm across standing on the floor, insFullHCm tall. 0 when the mark is at or
+// below the floor, or the numbers are not usable.
+static inline float tvBelowMarkL(const TankVolCal &c, float markHCm, float dFloorCm, float insFullHCm) {
+  if (!(markHCm > 0.0f) || !(dFloorCm >= TV_DIAM_MIN_CM && dFloorCm <= TV_DIAM_MAX_CM) || !tvGeomSane(c)) return 0.0f;
+  float r0 = dFloorCm * 0.5f, r1 = c.dBottomCm * 0.5f;
+  float v = TV_PI * markHCm * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0f / 1000.0f;
+  if (c.insDiamCm > 0.0f && insFullHCm > 0.0f) {
+    float ri = c.insDiamCm * 0.5f;
+    v -= TV_PI * ri * ri * (markHCm < insFullHCm ? markHCm : insFullHCm) / 1000.0f;
+  }
+  return v > 0.0f ? v : 0.0f;
+}
+// What the tank holds, for showing: tvLiters() plus the water under the mark -- unless calibration points already
+// count it. -1 (no reading) stays -1.
+static inline float tvInTankL(const TankVolCal &c, float liters, float belowMarkL) {
+  if (!(liters >= 0.0f)) return liters;
+  if (c.n > 0 || !(belowMarkL > 0.0f)) return liters;
+  return liters + belowMarkL;
+}
+
 #endif // TANK_VOLUME_H

@@ -175,8 +175,51 @@ void test_measured_tank_shape(void) {
   TEST_ASSERT_FLOAT_WITHIN(0.03f, 38.08f, tvLitersAtPct(body, 100.0f));
 }
 
+/* ---- litres IN THE TANK, for showing (3 Dec 2026: "the website shows wrong reading of tank in liters") ---- */
+void test_in_tank_litres_match_the_whole_body_from_the_floor(void) {
+  // The same reading two ways: the rig's cal (0 % mark 4.6 cm above the floor) plus the water under the mark,
+  // and the whole body measured from the floor. They must agree at every level.
+  TankVolCal res  = { 42.9f, 24.0f, tapeD(4.6f), tapeD(23.5f), 0, {0}, {0} };
+  TankVolCal body = { 47.5f, 11.7f, tapeD(0.0f), tapeD(35.8f), 0, {0}, {0} };
+  float below = tvBelowMarkL(res, 4.6f, tapeD(0.0f), 0.0f);
+  TEST_ASSERT_FLOAT_WITHIN(0.02f, 4.40f, below);                      // ~4.4 L were never shown
+  const float d[] = { 42.9f, 41.1f, 30.0f, 20.2f, 24.0f };
+  for (float cm : d)
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, tvLiters(body, cm), tvInTankL(res, tvLiters(res, cm), below));
+}
+void test_in_tank_litres_take_the_mixer_out(void) {
+  // Field log 18 Nov: the mixing tank at 41.1 cm showed 1.34 L. About 6 cm of water, less the mixer under it.
+  TankVolCal mix = { 42.9f, 24.0f, tapeD(4.6f), tapeD(23.5f), 0, {0}, {0}, 6.0f, 11.4f - 4.6f };
+  float below = tvBelowMarkL(mix, 4.6f, tapeD(0.0f), 11.4f);
+  float mixer = TV_PI * 3.0f * 3.0f * 4.6f / 1000.0f;                 // the mixer's 4.6 cm under the mark
+  TEST_ASSERT_FLOAT_WITHIN(0.02f, 4.40f - mixer, below);
+  // 41.1 cm = 6.4 cm of water above the floor: the whole body to there, less the mixer's 6.4 cm (~5.95 L; was ~1.5 L).
+  TankVolCal body = { 47.5f, 11.7f, tapeD(0.0f), tapeD(35.8f), 0, {0}, {0} };
+  float expect = tvLiters(body, 41.1f) - TV_PI * 3.0f * 3.0f * 6.4f / 1000.0f;
+  float shown = tvInTankL(mix, tvLiters(mix, 41.1f), below);
+  TEST_ASSERT_FLOAT_WITHIN(0.03f, expect, shown);
+  TEST_ASSERT_FLOAT_WITHIN(0.05f, 4.26f, shown - tvLiters(mix, 41.1f));   // the water under the mark, less the mixer
+}
+void test_in_tank_litres_add_nothing_with_calibration_points(void) {
+  TankVolCal c = { 42.9f, 24.0f, tapeD(4.6f), tapeD(23.5f), 0, {0}, {0} };
+  TEST_ASSERT_TRUE(tvAddPoint(c, 5.0f, 10.0f));                        // jug-measured: litres in the tank
+  float L = tvLiters(c, 37.9f);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, L, tvInTankL(c, L, 4.4f));
+}
+void test_in_tank_litres_keep_no_reading_and_odd_input(void) {
+  TankVolCal c = { 42.9f, 24.0f, tapeD(4.6f), tapeD(23.5f), 0, {0}, {0} };
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, -1.0f, tvInTankL(c, -1.0f, 4.4f));   // no reading stays "no reading"
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, tvBelowMarkL(c, 0.0f, tapeD(0.0f), 0.0f));    // mark at the floor
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, tvBelowMarkL(c, -2.0f, tapeD(0.0f), 0.0f));   // mark below the floor
+  TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, tvBelowMarkL(c, 4.6f, 1.0f, 0.0f));           // no usable floor diameter
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
+  RUN_TEST(test_in_tank_litres_match_the_whole_body_from_the_floor);
+  RUN_TEST(test_in_tank_litres_take_the_mixer_out);
+  RUN_TEST(test_in_tank_litres_add_nothing_with_calibration_points);
+  RUN_TEST(test_in_tank_litres_keep_no_reading_and_odd_input);
   RUN_TEST(test_measured_tank_shape);
   RUN_TEST(test_cone_empty_is_zero);
   RUN_TEST(test_cone_full_matches_frustum_formula);

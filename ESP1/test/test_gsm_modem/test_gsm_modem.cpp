@@ -32,6 +32,19 @@ struct FakeA7670 {
   std::string cpin = "+CPIN: READY";
   unsigned long sendLatencyMs = 500;
   int failSends = 0;                     // this many sends get +CMS ERROR
+  // This many sends ARE delivered but answered "+CMS ERROR: <timeoutText>" -- the rig on 17-18 Nov 2026.
+  int timeoutSends = 0;
+  std::string timeoutText = "Network timeout";
+  // This many sends are accepted ("+CMGS: n") and then answered "+CMS ERROR: unknown error" -- the rig on 17 Nov 2026.
+  int errorAfterAcceptSends = 0;
+  // Send a delivery report (+CDS) for each delivered text, when the driver's CNMI asked for them (ds=1).
+  bool sendReports = false;
+  int dropReports = 0;                   // the next this-many reports never come
+  bool dsAccepted = false;
+  // This many sends are delivered but answered only after lateAnswerMs (past the driver's 45 s wait).
+  int lateAnswerSends = 0;
+  unsigned long lateAnswerMs = 50000;
+  std::string lateAnswer = "";           // "" = "+CMGS: n" (it went out); else this line, e.g. "+CMS ERROR: 332"
   bool noPrompt = false;
   bool neverAnswerSend = false;
   std::string ussdReply = "+CUSD: 0,\"Your balance is P12.50\",15";
@@ -47,8 +60,20 @@ struct FakeA7670 {
   int mr = 40;
   int resets = 0;
 
-  void say(const std::string &s, unsigned long delay = 20) { out.push_back(Timed{simNow + delay, s}); }
+  void say(const std::string &s, unsigned long delay = 20) {
+    Timed t{simNow + delay, s};
+    auto it = out.begin();                               // keep the queue in time order (late answers jump ahead)
+    while (it != out.end() && it->due <= t.due) ++it;
+    out.insert(it, t);
+  }
   void line(const std::string &s, unsigned long delay = 20) { say("\r\n" + s + "\r\n", delay); }
+  // Delivery report for the text just numbered mr (text-mode +CDS, status 0 = delivered).
+  void report(unsigned long delay) {
+    if (!sendReports || !dsAccepted) return;
+    if (dropReports > 0) { dropReports--; return; }
+    line("+CDS: 6," + std::to_string(mr) + ",\"+639000000000\",145,\"26/12/04,10:00:00+32\",\"26/12/04,10:00:05+32\",0",
+         delay);
+  }
 
   void reset(unsigned long downMs) {
     booted = false;
@@ -83,10 +108,33 @@ struct FakeA7670 {
         inBody = false;
         if (neverAnswerSend) return;
         if (failSends > 0) { failSends--; line("+CMS ERROR: 500", sendLatencyMs); return; }
+        if (lateAnswerSends > 0) {
+          lateAnswerSends--;
+          sent.push_back(Sent{bodyTo, bodyText});
+          ++mr;
+          if (lateAnswer.empty()) { line("+CMGS: " + std::to_string(mr), lateAnswerMs); line("OK", lateAnswerMs + 5); }
+          else line(lateAnswer, lateAnswerMs);
+          report(lateAnswerMs + 2000);
+          return;
+        }
+        if (timeoutSends > 0) {
+          timeoutSends--;
+          sent.push_back(Sent{bodyTo, bodyText});                // the phone gets it all the same
+          ++mr;                                                  // the network numbered it; the modem never said
+          line("+CMS ERROR: " + timeoutText, sendLatencyMs);
+          report(sendLatencyMs + 2000);
+          return;
+        }
         sent.push_back(Sent{bodyTo, bodyText});
         char b[32];
         snprintf(b, sizeof(b), "+CMGS: %d", ++mr);
         line(b, sendLatencyMs);
+        report(sendLatencyMs + 2000);
+        if (errorAfterAcceptSends > 0) {
+          errorAfterAcceptSends--;
+          line("+CMS ERROR: unknown error", sendLatencyMs + 1);
+          return;
+        }
         line("OK", sendLatencyMs + 5);
       } else if (c == 0x1B) {
         inBody = false;
@@ -124,9 +172,15 @@ struct FakeA7670 {
     }
     if (c == "AT+CFUN=1,1") { line("OK"); resets++; reset(5000); return; }
     if (c.rfind("AT+CNMI=", 0) == 0) {
-      bool ds1 = c.find(",1,0", 10) != std::string::npos && c.rfind("AT+CNMI=2,2,0,1", 0) == 0;
-      bool mt2 = c.rfind("AT+CNMI=2,2", 0) == 0;
+      // AT+CNMI=<mode>,<mt>,<bm>,<ds>,<bfr>
+      std::vector<std::string> p;
+      size_t from = 8;
+      for (size_t k; (k = c.find(',', from)) != std::string::npos; from = k + 1) p.push_back(c.substr(from, k - from));
+      p.push_back(c.substr(from));
+      bool ds1 = p.size() > 3 && p[3] == "1";
+      bool mt2 = p.size() > 1 && p[1] == "2";
       if ((ds1 && cnmiRejectDs) || (mt2 && cnmiRejectMt2)) { line("ERROR"); return; }
+      dsAccepted = ds1;
       line("OK"); return;
     }
     if (c.rfind("AT+CMGR=", 0) == 0) {
@@ -349,6 +403,9 @@ void test_setup_sends_everything_sms_needs(void) {
 void test_cnmi_without_status_reports_falls_back_cleanly(void) {
   fake->cnmiRejectDs = true;
   startReady();
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,1,0,1,0"));       // the two other report forms are tried first
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=1,2,0,1,0"));
+  TEST_ASSERT_EQUAL_INT(3, loggedCount("CNMI_REFUSED|"));
   TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,2,0,0,0"));
   TEST_ASSERT_TRUE(fake->sawCmd("AT+CSMP=17,167,0,0"));
   TEST_ASSERT_FALSE(modem->deliveryReports());
@@ -456,7 +513,7 @@ void test_truncated_body_times_out_and_parser_recovers(void) {
 void test_stored_message_path_reads_then_deletes(void) {
   fake->cnmiRejectMt2 = true;
   startReady();
-  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,1,0,0,0"));
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,1,0,1,0"));       // store-and-notify, with delivery reports since 4 Dec
   fake->stored.push_back("STOP,ALL");
   fake->line("+CMTI: \"SM\",1");
   run(10000);
@@ -549,6 +606,236 @@ void test_unanswered_send_times_out_at_the_manual_limit(void) {
   TEST_ASSERT_FALSE(logged("TX_UNKNOWN"));
   run(20000);
   TEST_ASSERT_TRUE(logged("TX_UNKNOWN"));
+}
+
+/* ---- 3 Dec 2026: the daily report arrived 2-3 times over ----------------------------------------------
+ * Rig logs 17-18 Nov: every DAILY REPORT page was submitted, answered "+CMS ERROR: Network timeout", and re-sent
+ * 30 s and 60 s later -- the network had delivered each one. A report page is not re-sent on an unknown outcome. */
+void test_report_page_is_not_resent_after_a_network_timeout(void) {
+  fake->timeoutSends = 3;
+  startReady();
+  modem->enqueue("DAILY REPORT 1/3", "09000000000", 2, false);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());           // the owner gets it once (it was 3 times)
+  TEST_ASSERT_TRUE(logged("TX_ERR|Network timeout"));
+  TEST_ASSERT_TRUE(logged("TX_UNSURE|DAILY REPORT 1/3"));
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));
+  TEST_ASSERT_EQUAL_INT(0, modem->txGaveUp());
+  TEST_ASSERT_EQUAL_INT(1, modem->txUnsure());
+}
+void test_numeric_network_timeout_332_counts_as_unsure_too(void) {
+  fake->timeoutSends = 1;
+  fake->timeoutText = "332";
+  startReady();
+  modem->enqueue("R", "09000000000", 2, false);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());
+  TEST_ASSERT_TRUE(logged("TX_UNSURE|R"));
+}
+// 4 Dec 2026: an unsure alert is no longer re-sent 30 s later; it gets ONE marked repeat 5 minutes later.
+void test_alert_after_a_network_timeout_gets_one_marked_repeat_later(void) {
+  fake->timeoutSends = 1;
+  startReady();
+  modem->enqueue("ALERT,CRIT,X", "09000000000", 2);           // default: re-send when unsure
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());           // not re-sent within the old 30/60 s
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));
+  TEST_ASSERT_TRUE(logged("TX_UNSURE|ALERT,CRIT,X"));
+  TEST_ASSERT_TRUE(logged("TX_REPEAT_IN|300s"));
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsPending());
+  run(150000);                                                // past the 5 minutes
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());
+  TEST_ASSERT_EQUAL_STRING("REPEAT, may be a copy:\nALERT,CRIT,X", fake->sent[1].body.c_str());
+  TEST_ASSERT_EQUAL_STRING("09000000000", fake->sent[1].to.c_str());
+  TEST_ASSERT_TRUE(logged("TX_REPEAT|ALERT,CRIT,X"));
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsSent());
+  TEST_ASSERT_EQUAL_INT(0, modem->repeatsPending());
+  run(600000);
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());           // and only once
+}
+void test_report_page_still_retries_a_clear_failure(void) {
+  fake->failSends = 2;                                        // +CMS ERROR: 500 -- refused, not sent
+  startReady();
+  modem->enqueue("DAILY REPORT 1/3", "09000000000", 2, false);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(2, loggedCount("TX|RETRY"));
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());
+  TEST_ASSERT_FALSE(logged("TX_UNSURE"));
+}
+void test_report_page_unanswered_is_not_resent(void) {
+  fake->neverAnswerSend = true;
+  startReady();
+  modem->enqueue("DAILY REPORT 2/3", "09000000000", 2, false);
+  run(200000);
+  TEST_ASSERT_TRUE(logged("TX_UNKNOWN"));
+  TEST_ASSERT_TRUE(logged("TX_UNSURE|DAILY REPORT 2/3"));
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));
+}
+void test_unsure_pages_do_not_reset_the_modem(void) {
+  fake->timeoutSends = 3;
+  startReady();
+  modem->enqueue("P1", "09000000000", 2, false);
+  modem->enqueue("P2", "09000000000", 2, false);
+  modem->enqueue("P3", "09000000000", 2, false);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(3, (int)fake->sent.size());
+  TEST_ASSERT_EQUAL_INT(3, modem->txUnsure());
+  TEST_ASSERT_FALSE(logged("MODEM_RESET"));
+}
+
+/* ---- 4 Dec 2026: alerts arrived 3 times ----------------------------------------------------------------
+ * Rig log 17 Nov 11:51-11:53: submit -> Network timeout -> retry; submit -> "+CMGS: 190" then "+CMS ERROR: unknown
+ * error" -> retry; submit -> "+CMGS: 191" then the same error -> gave up. Three copies, two of them confirmed. */
+void test_error_after_cmgs_counts_as_sent_not_resent(void) {
+  fake->errorAfterAcceptSends = 3;
+  startReady();
+  modem->enqueue("ALERT,CRIT,X", "09000000000", 2);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());           // once (it was 3 times)
+  TEST_ASSERT_TRUE(logged("TX_ERR_AFTER_OK|unknown error"));
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));
+  TEST_ASSERT_EQUAL_INT(0, modem->txGaveUp());
+  TEST_ASSERT_FALSE(logged("TX|GAVE_UP"));
+}
+void test_error_after_cmgs_lets_the_next_message_go(void) {
+  fake->errorAfterAcceptSends = 1;
+  startReady();
+  modem->enqueue("A1", "09000000000", 2);
+  modem->enqueue("A2", "09000000000", 2);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());
+  TEST_ASSERT_EQUAL_STRING("A1", fake->sent[0].body.c_str());
+  TEST_ASSERT_EQUAL_STRING("A2", fake->sent[1].body.c_str());
+}
+void test_the_17_nov_alert_sequence_now_sends_one_and_a_marked_repeat(void) {
+  fake->timeoutSends = 1;                                     // 1st: Network timeout (delivered anyway)
+  fake->errorAfterAcceptSends = 2;                            // then: +CMGS + unknown error
+  startReady();
+  modem->enqueue("ALERT: Sensor not working", "09000000000", 2);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());           // was 3 within 2 minutes
+  run(300000);
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());           // + the marked repeat (no delivery reports here)
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));
+  TEST_ASSERT_EQUAL_INT(0, modem->txGaveUp());
+}
+// ... and with delivery reports working, the repeat is called off: one copy.
+void test_the_17_nov_alert_sequence_with_delivery_reports_sends_once(void) {
+  fake->sendReports = true;
+  fake->timeoutSends = 1;
+  startReady();
+  TEST_ASSERT_TRUE(modem->deliveryReports());
+  modem->enqueue("ALERT: Sensor not working", "09000000000", 2);
+  run(600000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());
+  TEST_ASSERT_TRUE(logged("TX_REPEAT_CANCELLED|delivered mr=41"));
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsCancelled());
+  TEST_ASSERT_EQUAL_INT(0, modem->repeatsPending());
+}
+
+/* ---- 4 Dec 2026: marked repeats, late answers, modem restarts mid-send ------------------------------- */
+void test_late_cmgs_calls_off_the_repeat(void) {
+  fake->lateAnswerSends = 1;                                  // answered after 50 s: the driver gave up at 45 s
+  startReady();
+  modem->enqueue("ALERT,CRIT,LATE", "09000000000", 2);
+  run(120000);
+  TEST_ASSERT_TRUE(logged("TX_UNKNOWN"));
+  TEST_ASSERT_TRUE(logged("TX_LATE_OK|41"));
+  TEST_ASSERT_TRUE(logged("TX_REPEAT_CANCELLED|late +CMGS"));
+  run(600000);
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());
+}
+void test_a_late_answer_is_not_pinned_on_the_next_text(void) {
+  fake->lateAnswerSends = 1;
+  fake->lateAnswer = "+CMS ERROR: Network timeout";           // the late answer of text 1
+  startReady();
+  modem->enqueue("R1", "09000000000", 2, false);
+  modem->enqueue("R2", "09000000000", 2, false);
+  run(300000);
+  TEST_ASSERT_TRUE(logged("TX_LATE_ERR|Network timeout"));
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());
+  TEST_ASSERT_EQUAL_STRING("R2", fake->sent[1].body.c_str());
+  TEST_ASSERT_EQUAL_INT(0, loggedCount("TX|RETRY"));          // R2 not blamed for R1's answer
+}
+void test_delivery_report_of_a_confirmed_text_does_not_cancel_a_repeat(void) {
+  fake->sendReports = true;
+  fake->timeoutSends = 1;
+  startReady();
+  modem->enqueue("A1", "09000000000", 2);                     // unsure, its report comes ~2 s later
+  run(1500);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsCancelled());        // A1's report (unknown ref) cancelled A1's repeat
+  modem->enqueue("A2", "09000000000", 2);
+  fake->timeoutSends = 1;
+  fake->dropReports = 1;                                      // A2's report never comes
+  modem->enqueue("A3", "09000000000", 2);                     // confirmed; its report must not cancel A2's
+  run(1000);
+  run(200000);
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsCancelled());
+  TEST_ASSERT_EQUAL_INT(1, modem->repeatsPending());
+}
+void test_a_repeat_is_never_repeated(void) {
+  fake->timeoutSends = 5;                                     // every send times out
+  startReady();
+  modem->enqueue("ALERT,X", "09000000000", 2);
+  run(1200000);
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());           // the alert + one repeat, then no more
+  TEST_ASSERT_EQUAL_INT(2, modem->txUnsure());
+}
+void test_a_long_alert_repeat_stays_one_sms(void) {
+  fake->timeoutSends = 1;
+  startReady();
+  std::string longMsg(158, 'x');
+  longMsg += "|";                                             // 2 septets: 160 in all
+  modem->enqueue(longMsg.c_str(), "09000000000", 2);
+  run(500000);
+  TEST_ASSERT_EQUAL_INT(2, (int)fake->sent.size());
+  TEST_ASSERT_TRUE(gsmSeptets(fake->sent[1].body.c_str()) <= 160);
+  TEST_ASSERT_EQUAL_INT(0, (int)fake->sent[1].body.find("REPEAT, may be a copy:\n"));
+}
+void test_with_every_repeat_slot_taken_an_alert_falls_back_to_a_retry(void) {
+  fake->timeoutSends = 5;
+  startReady();
+  for (int i = 0; i < 5; i++) modem->enqueue(("ALERT," + std::to_string(i)).c_str(), "09000000000", 2);
+  run(60000);
+  TEST_ASSERT_EQUAL_INT(4, modem->repeatsPending());
+  TEST_ASSERT_EQUAL_INT(1, loggedCount("TX|RETRY"));          // the 5th: no slot, so the old immediate retry
+}
+void test_modem_restart_mid_send_ends_it_at_once(void) {
+  fake->neverAnswerSend = true;
+  startReady();
+  modem->enqueue("ALERT,BOOT", "09000000000", 2);
+  run(3000);                                                  // submitted, waiting for its answer
+  fake->neverAnswerSend = false;
+  fake->cmds.clear();
+  fake->reset(2000);
+  run(20000);
+  TEST_ASSERT_TRUE(logged("TX|MODEM_RESTARTED"));
+  TEST_ASSERT_TRUE(logged("TX_UNSURE|ALERT,BOOT"));           // submitted: it may have left
+  TEST_ASSERT_FALSE(logged("TX_UNKNOWN"));                    // not the full 45 s wait
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,2,0,1,0"));       // set up again within the 20 s
+  TEST_ASSERT_TRUE(modem->ready());
+}
+void test_modem_restart_before_the_submit_is_a_plain_retry(void) {
+  fake->noPrompt = true;
+  startReady();
+  modem->enqueue("R", "09000000000", 2, false);
+  run(2000);                                                  // waiting for '>'
+  fake->noPrompt = false;
+  fake->reset(2000);
+  run(120000);
+  TEST_ASSERT_TRUE(logged("TX|MODEM_RESTARTED"));
+  TEST_ASSERT_FALSE(logged("TX_UNSURE"));
+  TEST_ASSERT_EQUAL_INT(1, loggedCount("TX|RETRY"));
+  TEST_ASSERT_EQUAL_INT(1, (int)fake->sent.size());
+}
+void test_second_cnmi_form_turns_delivery_reports_on(void) {
+  fake->cnmiRejectMt2 = true;                                 // refuses 2,2,0,1,0 -- takes 2,1,0,1,0
+  startReady();
+  TEST_ASSERT_TRUE(logged("CNMI_REFUSED|0"));
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CNMI=2,1,0,1,0"));
+  TEST_ASSERT_TRUE(modem->deliveryReports());
+  TEST_ASSERT_TRUE(fake->sawCmd("AT+CSMP=49,167,0,0"));
 }
 
 void test_gt_in_an_inbound_message_is_not_taken_as_the_prompt(void) {
@@ -785,6 +1072,25 @@ int main(int, char **) {
   RUN_TEST(test_retries_are_bounded_and_order_kept);
   RUN_TEST(test_no_prompt_aborts_with_esc_and_retries);
   RUN_TEST(test_unanswered_send_times_out_at_the_manual_limit);
+  RUN_TEST(test_report_page_is_not_resent_after_a_network_timeout);
+  RUN_TEST(test_numeric_network_timeout_332_counts_as_unsure_too);
+  RUN_TEST(test_alert_after_a_network_timeout_gets_one_marked_repeat_later);
+  RUN_TEST(test_report_page_still_retries_a_clear_failure);
+  RUN_TEST(test_report_page_unanswered_is_not_resent);
+  RUN_TEST(test_unsure_pages_do_not_reset_the_modem);
+  RUN_TEST(test_error_after_cmgs_counts_as_sent_not_resent);
+  RUN_TEST(test_error_after_cmgs_lets_the_next_message_go);
+  RUN_TEST(test_the_17_nov_alert_sequence_now_sends_one_and_a_marked_repeat);
+  RUN_TEST(test_the_17_nov_alert_sequence_with_delivery_reports_sends_once);
+  RUN_TEST(test_late_cmgs_calls_off_the_repeat);
+  RUN_TEST(test_a_late_answer_is_not_pinned_on_the_next_text);
+  RUN_TEST(test_delivery_report_of_a_confirmed_text_does_not_cancel_a_repeat);
+  RUN_TEST(test_a_repeat_is_never_repeated);
+  RUN_TEST(test_a_long_alert_repeat_stays_one_sms);
+  RUN_TEST(test_with_every_repeat_slot_taken_an_alert_falls_back_to_a_retry);
+  RUN_TEST(test_modem_restart_mid_send_ends_it_at_once);
+  RUN_TEST(test_modem_restart_before_the_submit_is_a_plain_retry);
+  RUN_TEST(test_second_cnmi_form_turns_delivery_reports_on);
   RUN_TEST(test_gt_in_an_inbound_message_is_not_taken_as_the_prompt);
   RUN_TEST(test_alphanumeric_recipient_is_dropped_without_blocking_the_queue);
   RUN_TEST(test_control_chars_cannot_end_the_body_early);
